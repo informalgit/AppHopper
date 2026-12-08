@@ -1995,6 +1995,7 @@ namespace AppHopper
             public uint Pid;
             public string AppId;
             public uint Tick;
+            public bool FromPoll;
         }
 
         static readonly List<ForegroundWindow> _mru = new List<ForegroundWindow>();
@@ -2087,7 +2088,12 @@ namespace AppHopper
 
         static void ObserveForeground(ForegroundWindow entered)
         {
-            if (entered.Hwnd == IntPtr.Zero || SameForegroundWindow(entered, _observedForeground)) return;
+            if (entered.Hwnd == IntPtr.Zero) return;
+            if (SameForegroundWindow(entered, _observedForeground))
+            {
+                if (!entered.FromPoll) _observedForeground.FromPoll = false;
+                return;
+            }
             // Ignore brief shell/tool-window interruptions. Eligible windows
             // still count when the user quickly switches away and back.
             bool shortRoundTrip = _mru.Count > 0 && SameForegroundWindow(entered, _mru[0])
@@ -2097,11 +2103,16 @@ namespace AppHopper
             _observedForeground = entered;
         }
 
-        static void SyncForegroundMru(IntPtr foreground)
+        static bool SyncForegroundMru(IntPtr foreground)
         {
             uint tick = CurrentTick();
-            ObserveForeground(CaptureForeground(foreground, tick));
+            var current = CaptureForeground(foreground, tick);
+            bool wasObserved = current.Hwnd != IntPtr.Zero
+                && SameForegroundWindow(current, _observedForeground) && !_observedForeground.FromPoll;
+            current.FromPoll = !wasObserved;
+            ObserveForeground(current);
             PushMru(_observedForeground, tick);
+            return wasObserved;
         }
 
         static void RememberActivation(IntPtr source, IntPtr target)
@@ -2130,7 +2141,9 @@ namespace AppHopper
             // OUTOFCONTEXT callbacks arrive on our UI thread. Use a bounded
             // post-handoff watermark to reject stale queued events without risking
             // signed 32-bit TickCount wraparound after 24.85 days of uptime.
-            if (hwnd == IntPtr.Zero || _session || _committing) return;
+            // The open overlay has its own frozen order. External focus can
+            // still change and should count towards the following gesture.
+            if (hwnd == IntPtr.Zero || _committing) return;
             if (_hasForegroundWatermark)
             {
                 if (unchecked(now - _ignoreForegroundThrough) >= ForegroundWatermarkWindowMs)
@@ -2388,7 +2401,7 @@ namespace AppHopper
                     return;
                 }
             }
-            SyncForegroundMru(fg);
+            bool foregroundWasObserved = SyncForegroundMru(fg);
             _pendingCommitKey = null;   // a click from a previous session can never apply here
             // A fresh gesture supersedes any activation still waiting on a
             // previously unresponsive target. Without this the old request
@@ -2432,25 +2445,13 @@ namespace AppHopper
             // window handle. If that window failed eligibility, enumeration did
             // not add it or any same-exe sibling: pin stays zero and the normal
             // unpinned MRU fallback selects the most recent other window.
-            IntPtr pin = IntPtr.Zero;
-            foreach (var e in order)
-                if (e.ReprHwnd == fg) { pin = fg; break; }
-
-            // pinned window first, then MRU-ish Z-order with topmost windows last
-            // (their raw Z-order position is meaningless: topmost windows are
-            // always painted above everything else regardless of activation)
             _apps = order;
-            _apps.Sort(delegate(AppEntry a, AppEntry b)
-            {
-                int ka = Logic.AppSortKey(a, pin), kb = Logic.AppSortKey(b, pin);
-                return ka != kb ? ka.CompareTo(kb) : a.Rank.CompareTo(b.Rank);
-            });
+            bool fgPinned = SortSessionEntries(fg, order, foregroundWasObserved);
             // Preselect the app the user last used. Slot 0 is the foreground app
             // only when it could be identified as such; if it could not (its
             // window is not in the cycle at all) slot 0 is already the most
             // recently used other app, and starting at 1 would skip it - which
             // is exactly the "Alt+Tab goes one app too far back" symptom.
-            bool fgPinned = pin != IntPtr.Zero;
             _index = Logic.InitialIndex(order.Count, reverse, fgPinned);
             _pageStart = Logic.PageStartFor(_index, _apps.Count, _layout.pageSize);
             if (_log != null)
@@ -2504,11 +2505,41 @@ namespace AppHopper
                 + " chrome=" + (perfChrome - perfThumbs) + " total=" + perfReveal
                 + " newIcons=" + (_iconQueuedCount - perfIconCacheBefore) + " apps=" + _apps.Count
                 + " reveal=" + (perfReveal - perfChrome) + " queue=" + perfQueue
-                + " ready=" + paintWatch.ElapsedMilliseconds + " chromeReuse=" + reuseChrome);
+                + " ready=" + paintWatch.ElapsedMilliseconds + " chromeReuse=" + reuseChrome
+                + " foregroundObserved=" + foregroundWasObserved);
             Log("session start, apps=" + _apps.Count + " scale=" + _scale.ToString("0.##")
                 + " panel=" + _layout.panelW + "x" + _layout.panelH + " tile=" + _layout.tileW + "x" + _layout.tileH
                 + " firstPaintMs=" + perfReveal + " waitMs=" + perfQueue
                 + " iconCache=" + _iconCache.Count);
+        }
+
+        static bool SortSessionEntries(IntPtr foreground, List<AppEntry> entries, bool foregroundWasObserved)
+        {
+            var current = entries.Find(e => e.ReprHwnd == foreground);
+            IntPtr pin = current == null ? IntPtr.Zero : foreground;
+
+            // If Alt+Tab beat the foreground notifications, a window that has
+            // never been seen by the hook normally sits right behind the new
+            // foreground window. Recover that slot without changing history
+            // or making a topmost window look recent just because it floats.
+            AppEntry previous = null;
+            if (!foregroundWasObserved && current != null && !current.Topmost)
+            {
+                foreach (var entry in entries)
+                    if (entry != current && !entry.Topmost && (previous == null || entry.Rank < previous.Rank)) previous = entry;
+                if (previous != null && (previous.Mru >= 0 || previous.Rank <= current.Rank)) previous = null;
+            }
+            entries.Sort(delegate(AppEntry a, AppEntry b)
+            {
+                int ka = Logic.AppSortKey(a, pin), kb = Logic.AppSortKey(b, pin);
+                return ka != kb ? ka.CompareTo(kb) : a.Rank.CompareTo(b.Rank);
+            });
+            if (previous != null)
+            {
+                entries.Remove(previous);
+                entries.Insert(1, previous);
+            }
+            return current != null;
         }
 
         static void InvalidateOverlayCache()
@@ -2972,7 +3003,7 @@ namespace AppHopper
                 EndSession();
                 Log("cancel");
             }
-            finally { FinishForegroundHandoff(); }
+            finally { _committing = false; }
         }
 
 
@@ -3019,7 +3050,7 @@ namespace AppHopper
                 EndSession();
                 Log("session aborted: no windows left");
             }
-            finally { FinishForegroundHandoff(); }
+            finally { _committing = false; }
         }
 
         // ================= live refresh =================
@@ -6026,6 +6057,28 @@ namespace AppHopper
                 }
             });
 
+            Test("first Alt+Tab after an unobserved click selects the new window ahead of stale history", delegate
+            {
+                var pinned = new AppEntry { ReprHwnd = new IntPtr(1), Rank = 10, Mru = 0 };
+                var justOpened = new AppEntry { ReprHwnd = new IntPtr(2), Rank = 14 };
+                var older = new AppEntry { ReprHwnd = new IntPtr(3), Rank = 17, Mru = 1 };
+                var alwaysOnTop = new AppEntry { ReprHwnd = new IntPtr(4), Rank = 1, Topmost = true };
+                var entries = new List<AppEntry> { alwaysOnTop, pinned, justOpened, older };
+
+                bool hasPin = SortSessionEntries(pinned.ReprHwnd, entries, false);
+                Check(entries[Logic.InitialIndex(entries.Count, false, hasPin)] == justOpened,
+                    "stale history hid the newly opened window behind an older target");
+
+                hasPin = SortSessionEntries(pinned.ReprHwnd, entries, true);
+                Check(entries[Logic.InitialIndex(entries.Count, false, hasPin)] == older,
+                    "Z-order displaced a known previous foreground window");
+
+                justOpened.Rank = pinned.Rank - 1;
+                hasPin = SortSessionEntries(pinned.ReprHwnd, entries, false);
+                Check(entries[Logic.InitialIndex(entries.Count, false, hasPin)] == older,
+                    "a window above the foreground displaced a known target");
+            });
+
             Test("activation history compares normalized windows", delegate
             {
                 var saved = new List<ForegroundWindow>(_mru);
@@ -6170,8 +6223,13 @@ namespace AppHopper
 
                         _session = true;
                         HandleForegroundEvent(b.Handle, wrappedNow + 100, wrappedNow + 100, false);
-                        Check(_observedForeground.Hwnd == RepresentativeOf(a.Handle),
-                            "callback mutated history while session was open");
+                        Check(_observedForeground.Hwnd == RepresentativeOf(b.Handle),
+                            "a new window focused during the visible overlay was discarded from the next session's history");
+                        Check(SyncForegroundMru(RepresentativeOf(b.Handle)), "an observed foreground was treated as a gap");
+                        Check(!SyncForegroundMru(RepresentativeOf(a.Handle)) && !SyncForegroundMru(RepresentativeOf(a.Handle)),
+                            "polling alone masked the same gap on a later Alt+Tab");
+                        HandleForegroundEvent(a.Handle, CurrentTick(), false);
+                        Check(SyncForegroundMru(RepresentativeOf(a.Handle)), "a late notification did not reconcile the gap");
                     }
                 }
                 finally
