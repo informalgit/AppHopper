@@ -2445,6 +2445,11 @@ namespace AppHopper
             // enumeration or a window that has since been recreated keeps the
             // previous mapping.
             _exeMemo.Clear();
+            // StartSession already resolved the foreground window's exe for
+            // the pin. Seeding it keeps the most expensive call in the hot
+            // path (OpenProcess + QueryFullProcessImageName) from running a
+            // second time on the same handle in the same gesture.
+            if (currentHwnd != IntPtr.Zero && currentExe != null) _exeMemo[currentHwnd] = currentExe;
             var order = new List<AppEntry>();
             var byKey = new Dictionary<string, AppEntry>(StringComparer.Ordinal);
             // Memoized per enumeration. The owner-chain rule evaluates a
@@ -2779,6 +2784,15 @@ namespace AppHopper
             if (_panel == null || !_panel.IsHandleCreated || _chrome == null || !_chrome.IsHandleCreated) return;
             EnsurePanelRegion();
             IntPtr chrome = _chrome.Handle, panel = _panel.Handle;
+            // PreparePanel has already placed and sized the panel for this
+            // layout. Repeating the same position in the reveal costs another
+            // window update on the first-paint path, so only the z-order and
+            // the show are requested when the bounds already match.
+            bool panelPlaced = _panelHasBounds
+                && _panelAppliedX == _layout.panelX && _panelAppliedY == _layout.panelY
+                && _panelAppliedW == _layout.panelW && _panelAppliedH == _layout.panelH;
+            uint panelFlags = 0x0010 | 0x0040 /*NOACTIVATE|SHOWWINDOW*/
+                | (panelPlaced ? 0x0001 | 0x0002 /*NOSIZE|NOMOVE*/ : 0u);
             IntPtr hdwp = NativeMethods.BeginDeferWindowPos(2);
             if (hdwp != IntPtr.Zero)
             {
@@ -2786,8 +2800,7 @@ namespace AppHopper
                     0x0001 | 0x0002 | 0x0010 | 0x0040 /*NOSIZE|NOMOVE|NOACTIVATE|SHOWWINDOW*/);
                 if (hdwp != IntPtr.Zero)
                     hdwp = NativeMethods.DeferWindowPos(hdwp, panel, chrome,
-                        _layout.panelX, _layout.panelY, _layout.panelW, _layout.panelH,
-                        0x0010 | 0x0040 /*NOACTIVATE|SHOWWINDOW*/);
+                        _layout.panelX, _layout.panelY, _layout.panelW, _layout.panelH, panelFlags);
                 if (hdwp != IntPtr.Zero && !NativeMethods.EndDeferWindowPos(hdwp)) hdwp = IntPtr.Zero;
             }
             if (hdwp == IntPtr.Zero)
@@ -2795,8 +2808,7 @@ namespace AppHopper
                 NativeMethods.SetWindowPos(chrome, IntPtr.Zero, 0, 0, 0, 0,
                     0x0001 | 0x0002 | 0x0010 | 0x0040);
                 NativeMethods.SetWindowPos(panel, chrome,
-                    _layout.panelX, _layout.panelY, _layout.panelW, _layout.panelH,
-                    0x0010 | 0x0040);
+                    _layout.panelX, _layout.panelY, _layout.panelW, _layout.panelH, panelFlags);
             }
             _panelAppliedX = _layout.panelX; _panelAppliedY = _layout.panelY;
             _panelAppliedW = _layout.panelW; _panelAppliedH = _layout.panelH;
