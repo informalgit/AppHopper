@@ -686,21 +686,30 @@ namespace AppHopper
         }
 
         // ================= theme / accent =================
-        static bool LightTheme()
+        // Both values come from the registry and only change when the user
+        // changes a personalization setting, so they are read once and
+        // invalidated by WM_SETTINGCHANGE / WM_DWMCOLORIZATIONCOLORCHANGED.
+        // Every Alt+Tab previously paid two registry open/read/close round
+        // trips on the first-paint path.
+        static bool _themeCached;
+        static bool _cachedLight;
+        static Color _cachedAccent;
+
+        static void InvalidateThemeCache() { _themeCached = false; }
+
+        static void EnsureThemeCache()
         {
+            if (_themeCached) return;
             try
             {
                 using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
                 {
                     var v = k == null ? null : k.GetValue("AppsUseLightTheme");
-                    return v is int && (int)v != 0;
+                    _cachedLight = v is int && (int)v != 0;
                 }
             }
-            catch { return false; }
-        }
-
-        static Color AccentColor()
-        {
+            catch { _cachedLight = false; }
+            _cachedAccent = Color.FromArgb(255, 0, 120, 215);
             try
             {
                 using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM"))
@@ -709,12 +718,24 @@ namespace AppHopper
                     if (v is int)
                     {
                         int c = (int)v & 0x00FFFFFF;
-                        return Color.FromArgb(255, c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
+                        _cachedAccent = Color.FromArgb(255, c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
                     }
                 }
             }
             catch { }
-            return Color.FromArgb(255, 0, 120, 215);
+            _themeCached = true;
+        }
+
+        static bool LightTheme()
+        {
+            EnsureThemeCache();
+            return _cachedLight;
+        }
+
+        static Color AccentColor()
+        {
+            EnsureThemeCache();
+            return _cachedAccent;
         }
 
         static Color CardColor(bool light) { return light ? Color.FromArgb(179, 255, 255, 255) : Color.FromArgb(210, 18, 18, 18); }
@@ -1372,6 +1393,15 @@ namespace AppHopper
                 {
                     InvalidateOverlayCache();
                     RequestHookRecovery("resume");
+                }
+                else if (m.Msg == 0x001A /*WM_SETTINGCHANGE*/
+                    || m.Msg == 0x031A /*WM_DWMCOLORIZATIONCOLORCHANGED*/)
+                {
+                    // Personalization changes: the cached light-theme and
+                    // accent values are now stale, and the chrome templates
+                    // keyed on them must be rebuilt on the next paint.
+                    InvalidateThemeCache();
+                    InvalidateOverlayCache();
                 }
                 if (_shellHookMessage != 0 && m.Msg == _shellHookMessage && m.WParam == new IntPtr(0x8006))
                     Log("shell flash hwnd=0x" + m.LParam.ToInt64().ToString("X")
@@ -2651,7 +2681,7 @@ namespace AppHopper
                 + " newIcons=" + (_iconQueuedCount - perfIconCacheBefore) + " apps=" + _apps.Count
                 + " reveal=" + (perfReveal - perfChrome) + " queue=" + perfQueue
                 + " ready=" + paintWatch.ElapsedMilliseconds + " chromeReuse=" + reuseChrome
-                + " foregroundObserved=" + foregroundWasObserved);
+                + " foregroundObserved=" + foregroundWasObserved + ChromeStageSummary());
             Log("session start, apps=" + _apps.Count + " scale=" + _scale.ToString("0.##")
                 + " panel=" + _layout.panelW + "x" + _layout.panelH + " tile=" + _layout.tileW + "x" + _layout.tileH
                 + " firstPaintMs=" + perfReveal + " waitMs=" + perfQueue
@@ -2893,6 +2923,9 @@ namespace AppHopper
                 && (_panel.Visible || NativeMethods.IsWindowVisible(_panel.Handle));
             bool chromeUp = _chrome != null && _chrome.IsHandleCreated
                 && (_chrome.Visible || NativeMethods.IsWindowVisible(_chrome.Handle));
+            // Commit and EndSession both hide; when nothing is up and no
+            // thumbnail is registered there is no work left to do.
+            if (!panelUp && !chromeUp && _thumbs.Count == 0) return;
             if (panelUp && chromeUp)
             {
                 IntPtr hdwp = NativeMethods.BeginDeferWindowPos(2);
@@ -3340,7 +3373,7 @@ namespace AppHopper
             if (hwnd == IntPtr.Zero) return false;
             uint pid;
             NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
-            return pid != 0 && pid == (uint)Process.GetCurrentProcess().Id;
+            return pid != 0 && pid == (uint)ProcessId;
         }
 
         // Window Hopper activation: attach to the current foreground thread
@@ -4386,23 +4419,126 @@ namespace AppHopper
             return (_apps.Count + size - 1) / size;
         }
 
-        static bool ChromePageMatches()
+        // Geometry, theme and page identity of the painted surface, independent
+        // of card content. When this holds, the previous surface is reusable
+        // and only the cards whose content changed need repainting.
+        static bool ChromeGeometryMatches(int w, int h)
         {
-            if (!_chromePageValid || _chromeW != _layout.panelW || _chromeH != _layout.panelH
+            if (!_chromePageValid || _chromeW != w || _chromeH != h
                 || _chromePageScale != _scale || _chromePageLight != _sessionLight || _chromePageAccent != _sessionAccent
                 || _chromePageStart != _pageStart || _chromePageSize != _layout.pageSize || _chromePageColumns != _layout.cols
                 || _chromeTotalPages != ChromeTotalPages()) return false;
+            return _chromeCards.Count == Math.Min(_layout.pageSize, _apps.Count - _pageStart);
+        }
 
-            int count = Math.Min(_layout.pageSize, _apps.Count - _pageStart);
-            if (_chromeCards.Count != count) return false;
-            for (int slot = 0; slot < count; slot++)
+        static bool ChromeCardChanged(int slot)
+        {
+            var card = _chromeCards[slot];
+            var app = _apps[_pageStart + slot];
+            return card.Title != CardTitle(app) || card.Icon != app.Icon
+                || card.HasThumbnail != (app.Thumb != IntPtr.Zero);
+        }
+
+        static bool ChromePageMatches()
+        {
+            if (!ChromeGeometryMatches(_layout.panelW, _layout.panelH)) return false;
+            for (int slot = 0; slot < _chromeCards.Count; slot++)
+                if (ChromeCardChanged(slot)) return false;
+            return true;
+        }
+
+        // Same stampability rule as DrawCardsBase. Every card footprint is
+        // written with SourceCopy there, which is what lets a single card be
+        // restamped over the existing surface and still match a full paint
+        // byte for byte.
+        static bool ChromeCardsStampable(int w, int h)
+        {
+            if (_cardSolidTemplate == null || _cardThumbTemplate == null) return false;
+            if (_tplTileW != _layout.tileW || _tplTileH != _layout.tileH || _layout.gap < 2 * _tplPad) return false;
+            int strokeW = Math.Max(1, Logic.Scaled(_scale, 1));
+            int pageEnd = Math.Min(_pageStart + _layout.pageSize, _apps.Count);
+            for (int i = _pageStart, slot = 0; i < pageEnd; ++i, ++slot)
             {
-                var card = _chromeCards[slot];
-                var app = _apps[_pageStart + slot];
-                if (card.Title != CardTitle(app) || card.Icon != app.Icon
-                    || card.HasThumbnail != (app.Thumb != IntPtr.Zero)) return false;
+                NativeMethods.RECT tile = Logic.TileRect(ref _layout, slot);
+                if (tile.Left - _tplPad <= strokeW || tile.Top - _tplPad <= strokeW
+                    || tile.Right + _tplPad >= w - strokeW || tile.Bottom + _tplPad >= h - strokeW) return false;
             }
             return true;
+        }
+
+        static void UnionDirty(ref NativeMethods.RECT acc, ref bool has, NativeMethods.RECT r)
+        {
+            if (r.Right <= r.Left || r.Bottom <= r.Top) return;
+            if (!has) { acc = r; has = true; return; }
+            acc.Left = Math.Min(acc.Left, r.Left);
+            acc.Top = Math.Min(acc.Top, r.Top);
+            acc.Right = Math.Max(acc.Right, r.Right);
+            acc.Bottom = Math.Max(acc.Bottom, r.Bottom);
+        }
+
+        // Repaint only the cards whose content changed, on the existing DIB.
+        // A full paint clears the whole surface and resubmits it; across
+        // sessions the geometry almost always matches and only a title, an
+        // icon or a thumbnail state differs, so this is the same pixels for a
+        // fraction of the work.
+        static void RenderChromeDifferential(int w, int h, IntPtr screenDc, bool showWindow)
+        {
+            EnsureRenderResources(_scale, _sessionLight, _sessionAccent);
+            bool hasDirty = false;
+            var dirty = new NativeMethods.RECT();
+            // Remove the previous focus ring first: its backup holds the
+            // pixels from before that ring was drawn.
+            if (_chromeDrawnIndex >= 0 && _ringBackupRect.Right > _ringBackupRect.Left && _ringBackupRect.Bottom > _ringBackupRect.Top)
+            {
+                RestoreRingPatch(_ringBackupRect);
+                UnionDirty(ref dirty, ref hasDirty, _ringBackupRect);
+            }
+            _ringBackupRect = new NativeMethods.RECT();
+            _chromeDrawnIndex = -1;
+
+            int pageEnd = Math.Min(_pageStart + _layout.pageSize, _apps.Count);
+            // A few pixels of slack cover the antialiased edge of a header
+            // drawn outside the tile footprint.
+            int margin = _tplPad + 4;
+            for (int i = _pageStart, slot = 0; i < pageEnd; ++i, ++slot)
+            {
+                if (!ChromeCardChanged(slot)) continue;
+                var app = _apps[i];
+                NativeMethods.RECT tile = Logic.TileRect(ref _layout, slot);
+                Bitmap tpl = app.Thumb != IntPtr.Zero ? _cardThumbTemplate : _cardSolidTemplate;
+                _chromeG.CompositingMode = CompositingMode.SourceCopy;
+                _chromeG.DrawImage(tpl, tile.Left - _tplPad, tile.Top - _tplPad, tpl.Width, tpl.Height);
+                _chromeG.CompositingMode = CompositingMode.SourceOver;
+                DrawCardHeader(_chromeG, app, tile);
+                UnionDirty(ref dirty, ref hasDirty, new NativeMethods.RECT
+                {
+                    Left = tile.Left - margin,
+                    Top = tile.Top - margin,
+                    Right = tile.Right + margin,
+                    Bottom = tile.Bottom + margin
+                });
+            }
+            _chromeG.Flush(FlushIntention.Sync);
+
+            if (_index >= _pageStart && _index < pageEnd)
+            {
+                int slot = _index - _pageStart;
+                NativeMethods.RECT tile = Logic.TileRect(ref _layout, slot);
+                NativeMethods.RECT ringRect = FocusRingBounds(tile, _scale, w, h);
+                SaveRingPatch(ringRect);
+                DrawFocusRing(_chromeG, tile, _scale);
+                _chromeG.Flush(FlushIntention.Sync);
+                _ringBackupRect = ringRect;
+                _chromeDrawnIndex = _index;
+                UnionDirty(ref dirty, ref hasDirty, ringRect);
+            }
+            _chromeCards.Clear();
+            for (int i = _pageStart; i < pageEnd; i++)
+            {
+                var app = _apps[i];
+                _chromeCards.Add(new ChromeCard { Title = CardTitle(app), Icon = app.Icon, HasThumbnail = app.Thumb != IntPtr.Zero });
+            }
+            SubmitChrome(w, h, screenDc, showWindow, hasDirty ? (NativeMethods.RECT?)dirty : null);
         }
 
         static bool ChromeSubmissionMatches(int w, int h)
@@ -4423,6 +4559,15 @@ namespace AppHopper
             try
             {
                 if (!EnsureChromeSurface(w, h, screenDc)) return;
+
+                // Cross-session reuse: geometry and theme still match, so
+                // restamp only the cards whose content differs instead of
+                // clearing and repainting the whole surface.
+                if (ChromeGeometryMatches(w, h) && ChromeCardsStampable(w, h))
+                {
+                    RenderChromeDifferential(w, h, screenDc, showWindow);
+                    return;
+                }
 
                 if (!full && _chromePageValid && _chromeW == w && _chromeH == h)
                 {
@@ -4467,16 +4612,25 @@ namespace AppHopper
                 _ringBackupRect = new NativeMethods.RECT();
                 bool light = _sessionLight;
                 Color accent = _sessionAccent;
+                // Sub-stage timings of a full paint: a multi-second chrome
+                // stage (seen at 9 s in the health log) can only be attributed
+                // to resources, clearing, card stamping, ring or submission
+                // once each is measured separately.
+                var chromeWatch = Stopwatch.StartNew();
                 EnsureRenderResources(_scale, light, accent);
                 EnsurePanelPath(w, h, Logic.Scaled(_scale, 8));
                 EnsureCardTemplates(ref _layout, light);
+                long chromeRes = chromeWatch.ElapsedTicks;
 
                 NativeMethods.ZeroMemory(_chromeBits, (UIntPtr)((long)w * h * 4));
                 _chromeG.CompositingMode = CompositingMode.SourceOver;
                 _chromeG.DrawPath(_panelStrokePen, _panelPath);
+                long chromeZero = chromeWatch.ElapsedTicks;
                 DrawCardsBase(_chromeG, w, h, light);
                 DrawPageIndicator(_chromeG, w, h, light);
+                // Required: SaveRingPatch reads the DIB bits directly below.
                 _chromeG.Flush(FlushIntention.Sync);
+                long chromeCards = chromeWatch.ElapsedTicks;
 
                 int fullEnd = Math.Min(_pageStart + _layout.pageSize, _apps.Count);
                 if (_index >= _pageStart && _index < fullEnd)
@@ -4505,11 +4659,43 @@ namespace AppHopper
                 _chromePageAccent = accent;
                 _chromePageValid = true;
                 SubmitChrome(w, h, screenDc, showWindow, null);
+                RecordChromeStages(chromeWatch, chromeRes, chromeZero, chromeCards);
             }
             finally
             {
                 NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
             }
+        }
+
+        // Aggregates the full-paint sub-stages across a session so the single
+        // "perf start" line can carry them without a log line per repaint.
+        static long _chromeResTicks, _chromeZeroTicks, _chromeCardsTicks, _chromeRingTicks;
+        static int _chromeFullPaints;
+
+        static void RecordChromeStages(Stopwatch watch, long res, long zero, long cards)
+        {
+            long now = watch.ElapsedTicks;
+            _chromeResTicks += res;
+            _chromeZeroTicks += zero - res;
+            _chromeCardsTicks += cards - zero;
+            // Everything between the card stamp and submission is the focus
+            // ring patch (save + draw + flush) plus the page bookkeeping.
+            _chromeRingTicks += now - cards;
+            _chromeFullPaints++;
+        }
+
+        static string ChromeStageSummary()
+        {
+            if (_chromeFullPaints == 0) return "";
+            double ms = 1000.0 / Stopwatch.Frequency;
+            string s = " chromePaints=" + _chromeFullPaints
+                + " chromeRes=" + (_chromeResTicks * ms).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                + " chromeZero=" + (_chromeZeroTicks * ms).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                + " chromeCards=" + (_chromeCardsTicks * ms).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                + " chromeRingSubmit=" + (_chromeRingTicks * ms).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+            _chromeResTicks = _chromeZeroTicks = _chromeCardsTicks = _chromeRingTicks = 0;
+            _chromeFullPaints = 0;
+            return s;
         }
 
         static void DrawCardHeader(Graphics g, AppEntry app, NativeMethods.RECT tile)
@@ -7233,6 +7419,176 @@ namespace AppHopper
                     _index = savedIndex; _pageStart = savedPageStart;
                     _sessionLight = savedLight; _sessionAccent = savedAccent;
                     _panelHasBounds = savedHasBounds; _panelHasRgn = savedHasRgn; _panelHasBg = savedHasBg;
+                }
+            });
+
+            Test("full chrome paint sub-stages are measured", delegate
+            {
+                PanelForm savedPanel = _panel;
+                ChromeForm savedChrome = _chrome;
+                var savedApps = new List<AppEntry>(_apps);
+                var savedLayout = _layout;
+                double savedScale = _scale;
+                int savedIndex = _index, savedPageStart = _pageStart;
+                bool savedLight = _sessionLight;
+                Color savedAccent = _sessionAccent;
+                try
+                {
+                    DisposeChromeSurface();
+                    DisposeRenderCache();
+                    _panelHasBounds = _panelHasRgn = _panelHasBg = false;
+                    using (var panel = new PanelForm())
+                    using (var chrome = new ChromeForm())
+                    {
+                        chrome.Owner = panel;
+                        GC.KeepAlive(panel.Handle); GC.KeepAlive(chrome.Handle);
+                        _panel = panel;
+                        _chrome = chrome;
+                        _scale = 1.5;
+                        _sessionLight = false;
+                        _sessionAccent = Color.FromArgb(255, 0, 120, 215);
+                        Logic.ComputeLayout(new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 }, 12, _scale, ref _layout);
+                        _scale = _layout.scale;
+                        _apps.Clear();
+                        for (int i = 0; i < 12; i++)
+                            _apps.Add(new AppEntry { ReprHwnd = new IntPtr(i + 1), Exe = "bench" + i + ".exe", Key = "bench" + i + "|" + (i + 1), Title = "Bench Window " + i, Icon = SystemIcons.Application, Thumb = i % 3 == 2 ? IntPtr.Zero : new IntPtr(i + 1) });
+                        _pageStart = 0;
+                        _index = 0;
+                        // Warm one paint so font/template/DIB creation is excluded.
+                        RenderChrome(true, false);
+                        const int paints = 20;
+
+                        // Full path: force the geometry check to fail so the
+                        // whole surface is cleared and repainted.
+                        _chromeResTicks = _chromeZeroTicks = _chromeCardsTicks = _chromeRingTicks = 0;
+                        _chromeFullPaints = 0;
+                        var fullWatch = Stopwatch.StartNew();
+                        for (int i = 0; i < paints; i++)
+                        {
+                            _index = i % _apps.Count;
+                            _chromePageValid = false;
+                            RenderChrome(true, false);
+                        }
+                        fullWatch.Stop();
+                        double ms = 1000.0 / Stopwatch.Frequency;
+                        Console.WriteLine("chrome full paint x" + paints + " avg=" + (fullWatch.Elapsed.TotalMilliseconds / paints).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                            + "ms res=" + (_chromeResTicks * ms / paints).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                            + " zero=" + (_chromeZeroTicks * ms / paints).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                            + " cards=" + (_chromeCardsTicks * ms / paints).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                            + " ringSubmit=" + (_chromeRingTicks * ms / paints).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                            + " size=" + _chromeW + "x" + _chromeH);
+                        Check(_chromeFullPaints == paints, "full paint sub-stages were not recorded");
+
+                        // Differential path: same geometry, one card's content
+                        // changes per iteration.
+                        _chromeResTicks = _chromeZeroTicks = _chromeCardsTicks = _chromeRingTicks = 0;
+                        _chromeFullPaints = 0;
+                        var diffWatch = Stopwatch.StartNew();
+                        for (int i = 0; i < paints; i++)
+                        {
+                            _index = i % _apps.Count;
+                            _apps[i % _apps.Count].Title = "Bench Window " + i + " changed";
+                            RenderChrome(true, false);
+                        }
+                        diffWatch.Stop();
+                        Console.WriteLine("chrome differential x" + paints + " avg=" + (diffWatch.Elapsed.TotalMilliseconds / paints).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                            + "ms size=" + _chromeW + "x" + _chromeH);
+                        Check(_chromeFullPaints == 0, "differential path fell back to a full paint");
+                    }
+                }
+                finally
+                {
+                    HideOverlay();
+                    DisposeChromeSurface();
+                    DisposeRenderCache();
+                    _chromeResTicks = _chromeZeroTicks = _chromeCardsTicks = _chromeRingTicks = 0;
+                    _chromeFullPaints = 0;
+                    _panel = savedPanel; _chrome = savedChrome;
+                    _apps.Clear(); _apps.AddRange(savedApps);
+                    _layout = savedLayout; _scale = savedScale;
+                    _index = savedIndex; _pageStart = savedPageStart;
+                    _sessionLight = savedLight; _sessionAccent = savedAccent;
+                }
+            });
+
+            Test("differential chrome repaint matches a full repaint byte for byte", delegate
+            {
+                PanelForm savedPanel = _panel;
+                ChromeForm savedChrome = _chrome;
+                var savedApps = new List<AppEntry>(_apps);
+                var savedLayout = _layout;
+                double savedScale = _scale;
+                int savedIndex = _index, savedPageStart = _pageStart;
+                bool savedLight = _sessionLight;
+                Color savedAccent = _sessionAccent;
+                try
+                {
+                    DisposeChromeSurface();
+                    DisposeRenderCache();
+                    _panelHasBounds = _panelHasRgn = _panelHasBg = false;
+                    using (var panel = new PanelForm())
+                    using (var chrome = new ChromeForm())
+                    {
+                        chrome.Owner = panel;
+                        GC.KeepAlive(panel.Handle); GC.KeepAlive(chrome.Handle);
+                        _panel = panel;
+                        _chrome = chrome;
+                        _scale = 1.5;
+                        _sessionLight = false;
+                        _sessionAccent = Color.FromArgb(255, 0, 120, 215);
+                        Logic.ComputeLayout(new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 }, 9, _scale, ref _layout);
+                        _scale = _layout.scale;
+                        _apps.Clear();
+                        for (int i = 0; i < 9; i++)
+                            _apps.Add(new AppEntry { ReprHwnd = new IntPtr(i + 1), Exe = "diff" + i + ".exe", Key = "diff" + i + "|" + (i + 1), Title = "Diff Window " + i, Icon = SystemIcons.Application, Thumb = new IntPtr(i + 1) });
+                        _pageStart = 0;
+                        _index = 0;
+                        RenderChrome(true, false);
+                        int byteCount = _chromeW * _chromeH * 4;
+
+                        // Each mutation exercises one difference the differential
+                        // path has to repaint: title, icon, thumbnail state, and
+                        // the focus ring moving to another card.
+                        for (int round = 0; round < 6; round++)
+                        {
+                            int slot = round % _apps.Count;
+                            switch (round % 3)
+                            {
+                                case 0: _apps[slot].Title = "Renamed " + round; break;
+                                case 1: _apps[slot].Icon = SystemIcons.Information; break;
+                                default: _apps[slot].Thumb = IntPtr.Zero; break;
+                            }
+                            _index = (slot + 3) % _apps.Count;
+
+                            bool reuse = ChromeGeometryMatches(_layout.panelW, _layout.panelH)
+                                && ChromeCardsStampable(_layout.panelW, _layout.panelH);
+                            Check(reuse, "round " + round + " did not take the differential path");
+                            RenderChrome(true, false);
+                            byte[] differential = new byte[byteCount];
+                            Marshal.Copy(_chromeBits, differential, 0, byteCount);
+
+                            _chromePageValid = false;
+                            RenderChrome(true, false);
+                            byte[] full = new byte[byteCount];
+                            Marshal.Copy(_chromeBits, full, 0, byteCount);
+                            for (int k = 0; k < byteCount; k++)
+                                if (differential[k] != full[k])
+                                    throw new Exception("differential paint differed from full paint at round " + round
+                                        + " byte " + k + " (pixel " + ((k / 4) % _chromeW) + "," + ((k / 4) / _chromeW)
+                                        + " ch=" + (k % 4) + ": diff=" + differential[k] + " vs full=" + full[k] + ")");
+                        }
+                    }
+                }
+                finally
+                {
+                    HideOverlay();
+                    DisposeChromeSurface();
+                    DisposeRenderCache();
+                    _panel = savedPanel; _chrome = savedChrome;
+                    _apps.Clear(); _apps.AddRange(savedApps);
+                    _layout = savedLayout; _scale = savedScale;
+                    _index = savedIndex; _pageStart = savedPageStart;
+                    _sessionLight = savedLight; _sessionAccent = savedAccent;
                 }
             });
 
