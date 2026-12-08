@@ -850,36 +850,85 @@ namespace AppHopper
         static System.Windows.Forms.Timer _hookHealthTimer;
         static string _healthLogPath;
         static string _healthLogDirReady;
+        static readonly object HealthLogLock = new object();
+        static readonly Queue<string> HealthLogQueue = new Queue<string>();
+        static bool _healthLogDraining;
+        static readonly int ProcessId = Process.GetCurrentProcess().Id;
         const long MaxHealthLogBytes = 256 * 1024;
 
-        // Sparse diagnostics remain available without --log. Retain previous
-        // runs in three bounded files; never record titles or raw keystrokes.
+        // Keep disk latency off the overlay and hook thread. One writer
+        // preserves record order and owns rotation across the three files.
         static void HealthLog(string message)
         {
-            if (_healthLogPath == null) return;
+            string path = _healthLogPath;
+            if (path == null) return;
+            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff ")
+                + "pid=" + ProcessId + " " + message + Environment.NewLine;
+            lock (HealthLogLock)
+            {
+                // Bound memory even if the disk is slow or temporarily unavailable.
+                if (HealthLogQueue.Count == 256) HealthLogQueue.Dequeue();
+                HealthLogQueue.Enqueue(line);
+                if (_healthLogDraining) return;
+                _healthLogDraining = ThreadPool.QueueUserWorkItem(delegate { DrainHealthLog(path); });
+            }
+        }
+
+        static void DrainHealthLog(string path)
+        {
+            while (true)
+            {
+                string line;
+                lock (HealthLogLock)
+                {
+                    if (HealthLogQueue.Count == 0)
+                    {
+                        _healthLogDraining = false;
+                        Monitor.PulseAll(HealthLogLock);
+                        return;
+                    }
+                    line = HealthLogQueue.Dequeue();
+                }
+                WriteHealthLog(path, line);
+            }
+        }
+
+        static bool FlushHealthLog(int timeoutMs)
+        {
+            var elapsed = Stopwatch.StartNew();
+            lock (HealthLogLock)
+            {
+                while (_healthLogDraining)
+                {
+                    int remaining = timeoutMs - (int)elapsed.ElapsedMilliseconds;
+                    if (remaining <= 0) return false;
+                    Monitor.Wait(HealthLogLock, remaining);
+                }
+                return HealthLogQueue.Count == 0;
+            }
+        }
+
+        static void WriteHealthLog(string path, string line)
+        {
             try
             {
-                string dir = Path.GetDirectoryName(_healthLogPath);
+                string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !string.Equals(_healthLogDirReady, dir, StringComparison.OrdinalIgnoreCase))
                 {
                     Directory.CreateDirectory(dir);
                     _healthLogDirReady = dir;
                 }
-                if (File.Exists(_healthLogPath) && new FileInfo(_healthLogPath).Length >= MaxHealthLogBytes)
+                if (File.Exists(path) && new FileInfo(path).Length >= MaxHealthLogBytes)
                 {
-                    File.Delete(_healthLogPath + ".2");
-                    if (File.Exists(_healthLogPath + ".1")) File.Move(_healthLogPath + ".1", _healthLogPath + ".2");
-                    File.Move(_healthLogPath, _healthLogPath + ".1");
+                    File.Delete(path + ".2");
+                    if (File.Exists(path + ".1")) File.Move(path + ".1", path + ".2");
+                    File.Move(path, path + ".1");
                 }
-                File.AppendAllText(_healthLogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff ")
-                    + "pid=" + Process.GetCurrentProcess().Id + " " + message + Environment.NewLine, new UTF8Encoding(false));
+                File.AppendAllText(path, line, new UTF8Encoding(false));
             }
             catch (IOException) { _healthLogDirReady = null; }
             catch (UnauthorizedAccessException) { }
-            // Logging is best effort and runs from the activation path, where a
-            // throw between AttachThreadInput and its finally would leave the
-            // queues joined. Never let a log failure escape.
-            catch (Exception) { }
+            catch (Exception) { } // Diagnostics must survive filesystem failures.
         }
 
         static void RequestHookRecovery(string reason)
@@ -1049,8 +1098,20 @@ namespace AppHopper
         static long _ringBackupCap;
         static NativeMethods.RECT _ringBackupRect;
         static bool _chromePageValid;
+        struct ChromeCard
+        {
+            public string Title;
+            public Icon Icon;
+            public bool HasThumbnail;
+        }
+        static readonly List<ChromeCard> _chromeCards = new List<ChromeCard>();
+        static int _chromePageStart, _chromePageSize, _chromePageColumns, _chromeTotalPages;
+        static double _chromePageScale;
+        static bool _chromePageLight;
+        static Color _chromePageAccent;
         static int _chromeDrawnIndex = -1;
         static bool _chromeSubmittedOnce;
+        static IntPtr _chromeSubmittedHwnd;
         static int _chromeSubmittedX, _chromeSubmittedY, _chromeSubmittedW, _chromeSubmittedH;
 
         static bool _sessionLight;
@@ -2027,10 +2088,11 @@ namespace AppHopper
         static void ObserveForeground(ForegroundWindow entered)
         {
             if (entered.Hwnd == IntPtr.Zero || SameForegroundWindow(entered, _observedForeground)) return;
-            // Only collapse a short round trip to the window that just lost
-            // foreground. A -> B -> C always records B, even for rapid clicks.
+            // Ignore brief shell/tool-window interruptions. Eligible windows
+            // still count when the user quickly switches away and back.
             bool shortRoundTrip = _mru.Count > 0 && SameForegroundWindow(entered, _mru[0])
-                && unchecked(entered.Tick - _observedForeground.Tick) < ShortRoundTripMs;
+                && unchecked(entered.Tick - _observedForeground.Tick) < ShortRoundTripMs
+                && AltTabIneligibilityReason(_observedForeground.Hwnd) != null;
             if (!shortRoundTrip) PushMru(_observedForeground, entered.Tick);
             _observedForeground = entered;
         }
@@ -2293,6 +2355,7 @@ namespace AppHopper
             // the overlay is up. Lets a user-reported "slow" be attributed to a
             // stage instead of guessed at.
             var paintWatch = Stopwatch.StartNew();
+            uint perfQueue = unchecked(CurrentTick() - _hookEventTime);
             IntPtr fgRaw = NativeMethods.GetForegroundWindow();
             if (fgRaw == IntPtr.Zero) { Log("start aborted: no foreground window"); return; }
             // Query fresh: the exe memo still holds the prior session's values until EnumerateEntries clears it below.
@@ -2420,7 +2483,8 @@ namespace AppHopper
             long perfPanel = paintWatch.ElapsedMilliseconds;
             RegisterThumbnails();
             long perfThumbs = paintWatch.ElapsedMilliseconds;
-            RenderChrome(true, false);
+            bool reuseChrome = ChromePageMatches();
+            RenderChrome(!reuseChrome, false);
             long perfChrome = paintWatch.ElapsedMilliseconds;
             RevealOverlay();
             long perfReveal = paintWatch.ElapsedMilliseconds;
@@ -2437,20 +2501,13 @@ namespace AppHopper
             }
             HealthLog("perf start enum=" + perfEnumerate + " icons=" + (perfIcons - perfEnumerate)
                 + " panel=" + ((perfPanel - perfIcons) + (perfReveal - perfChrome)) + " thumbs=" + (perfThumbs - perfPanel)
-                + " chrome=" + (perfChrome - perfThumbs) + " total=" + paintWatch.ElapsedMilliseconds
+                + " chrome=" + (perfChrome - perfThumbs) + " total=" + perfReveal
                 + " newIcons=" + (_iconQueuedCount - perfIconCacheBefore) + " apps=" + _apps.Count
-                + " reveal=" + (perfReveal - perfChrome));
-            // firstPaintMs is entirely our own synchronous work (enumerate,
-            // layout, show, icons, thumbnails, chrome submit). Icons are the
-            // only part of it that reaches into another process without a
-            // timeout of its own, so the cached/pending split is recorded too.
+                + " reveal=" + (perfReveal - perfChrome) + " queue=" + perfQueue
+                + " ready=" + paintWatch.ElapsedMilliseconds + " chromeReuse=" + reuseChrome);
             Log("session start, apps=" + _apps.Count + " scale=" + _scale.ToString("0.##")
                 + " panel=" + _layout.panelW + "x" + _layout.panelH + " tile=" + _layout.tileW + "x" + _layout.tileH
-                + " firstPaintMs=" + paintWatch.ElapsedMilliseconds
-                // waitMs: keypress -> the moment this session began doing any
-                // work. firstPaintMs: our work until the overlay is drawn.
-                // A large waitMs with a small firstPaintMs is not our code.
-                + " waitMs=" + (int)(unchecked((uint)Environment.TickCount - _hookEventTime))
+                + " firstPaintMs=" + perfReveal + " waitMs=" + perfQueue
                 + " iconCache=" + _iconCache.Count);
         }
 
@@ -2654,10 +2711,8 @@ namespace AppHopper
         // The overlay never owns foreground; hiding it needs no handback.
         static void HideOverlay()
         {
-            _chromeSubmittedOnce = false;
-            _chromePageValid = false;
-            _chromeDrawnIndex = -1;
-            _ringBackupRect = new NativeMethods.RECT();
+            // Hiding preserves the last layered bitmap. The next open checks
+            // its layout, card content and position before reusing it.
             bool panelUp = _panel != null && _panel.IsHandleCreated
                 && (_panel.Visible || NativeMethods.IsWindowVisible(_panel.Handle));
             bool chromeUp = _chrome != null && _chrome.IsHandleCreated
@@ -3870,6 +3925,7 @@ namespace AppHopper
             _chromeBits = IntPtr.Zero;
             _chromeW = 0; _chromeH = 0;
             _chromePageValid = false;
+            _chromeCards.Clear();
             _chromeDrawnIndex = -1;
             _chromeSubmittedOnce = false;
         }
@@ -4140,10 +4196,49 @@ namespace AppHopper
 
         static void RenderChrome() { RenderChrome(true, true); }
 
+        static string CardTitle(AppEntry app)
+        {
+            return string.IsNullOrEmpty(app.Title) ? Path.GetFileName(app.Exe) : app.Title;
+        }
+
+        static int ChromeTotalPages()
+        {
+            int size = Math.Max(1, _layout.pageSize);
+            return (_apps.Count + size - 1) / size;
+        }
+
+        static bool ChromePageMatches()
+        {
+            if (!_chromePageValid || _chromeW != _layout.panelW || _chromeH != _layout.panelH
+                || _chromePageScale != _scale || _chromePageLight != _sessionLight || _chromePageAccent != _sessionAccent
+                || _chromePageStart != _pageStart || _chromePageSize != _layout.pageSize || _chromePageColumns != _layout.cols
+                || _chromeTotalPages != ChromeTotalPages()) return false;
+
+            int count = Math.Min(_layout.pageSize, _apps.Count - _pageStart);
+            if (_chromeCards.Count != count) return false;
+            for (int slot = 0; slot < count; slot++)
+            {
+                var card = _chromeCards[slot];
+                var app = _apps[_pageStart + slot];
+                if (card.Title != CardTitle(app) || card.Icon != app.Icon
+                    || card.HasThumbnail != (app.Thumb != IntPtr.Zero)) return false;
+            }
+            return true;
+        }
+
+        static bool ChromeSubmissionMatches(int w, int h)
+        {
+            return _chromeSubmittedOnce && _chrome != null && _chrome.IsHandleCreated && _chrome.Handle == _chromeSubmittedHwnd
+                && _chromeSubmittedX == _layout.panelX && _chromeSubmittedY == _layout.panelY
+                && _chromeSubmittedW == w && _chromeSubmittedH == h;
+        }
+
         static void RenderChrome(bool full, bool showWindow)
         {
             int w = _layout.panelW, h = _layout.panelH;
             if (w <= 0 || h <= 0) return;
+            if (!full && _chromePageValid && _chromeDrawnIndex == _index && ChromeSubmissionMatches(w, h)
+                && (!showWindow || (_chrome.Visible && NativeMethods.IsWindowVisible(_chrome.Handle)))) return;
             IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
             if (screenDc == IntPtr.Zero) return;
             try
@@ -4152,9 +4247,6 @@ namespace AppHopper
 
                 if (!full && _chromePageValid && _chromeW == w && _chromeH == h)
                 {
-                    if (_chromeDrawnIndex == _index && _chromeSubmittedOnce
-                        && (!showWindow || (_chrome != null && _chrome.Visible && NativeMethods.IsWindowVisible(_chrome.Handle))))
-                        return;
                     EnsureRenderResources(_scale, _sessionLight, _sessionAccent);
                     bool hasDirty = false;
                     var dirty = new NativeMethods.RECT();
@@ -4219,6 +4311,19 @@ namespace AppHopper
                     _ringBackupRect = ringRect;
                     _chromeDrawnIndex = _index;
                 }
+                _chromeCards.Clear();
+                for (int i = _pageStart; i < fullEnd; i++)
+                {
+                    var app = _apps[i];
+                    _chromeCards.Add(new ChromeCard { Title = CardTitle(app), Icon = app.Icon, HasThumbnail = app.Thumb != IntPtr.Zero });
+                }
+                _chromePageStart = _pageStart;
+                _chromePageSize = _layout.pageSize;
+                _chromePageColumns = _layout.cols;
+                _chromeTotalPages = ChromeTotalPages();
+                _chromePageScale = _scale;
+                _chromePageLight = light;
+                _chromePageAccent = accent;
                 _chromePageValid = true;
                 SubmitChrome(w, h, screenDc, showWindow, null);
             }
@@ -4240,9 +4345,8 @@ namespace AppHopper
                 else g.DrawIcon(app.Icon, new Rectangle(hdr.Left, iy, _layout.iconSize, _layout.iconSize));
                 textLeft = hdr.Left + _layout.iconSize + Logic.Scaled(_scale, 8);
             }
-            string title = string.IsNullOrEmpty(app.Title) ? Path.GetFileName(app.Exe) : app.Title;
             var rect = new RectangleF(textLeft, tile.Top, hdr.Right - textLeft, _layout.headerH);
-            g.DrawString(title, _headerFont, _headerBrush, rect, _headerFormat);
+            g.DrawString(CardTitle(app), _headerFont, _headerBrush, rect, _headerFormat);
         }
 
         static void DrawCardDirect(Graphics g, AppEntry app, NativeMethods.RECT tile, bool light)
@@ -4326,10 +4430,9 @@ namespace AppHopper
 
         static void DrawPageIndicator(Graphics g, int w, int h, bool light)
         {
-            int pageSize = _layout.pageSize > 0 ? _layout.pageSize : 1;
-            int totalPages = (_apps.Count + pageSize - 1) / pageSize;
+            int totalPages = ChromeTotalPages();
             if (totalPages <= 1) return;
-            int cur = _pageStart / pageSize + 1;
+            int cur = _pageStart / Math.Max(1, _layout.pageSize) + 1;
             var rect = new RectangleF(_layout.pad, h - _layout.pad, w - 2 * _layout.pad, _layout.pad);
             g.DrawString(cur + " / " + totalPages, _headerFont, _headerBrush, rect, _pageFormat);
         }
@@ -4347,9 +4450,7 @@ namespace AppHopper
             bool updated = false;
             if (dirtyRect.HasValue
                 && dirtyRect.Value.Right > dirtyRect.Value.Left && dirtyRect.Value.Bottom > dirtyRect.Value.Top
-                && _chromeSubmittedOnce && NativeMethods.IsWindowVisible(_chrome.Handle)
-                && _chromeSubmittedX == dst.X && _chromeSubmittedY == dst.Y
-                && _chromeSubmittedW == w && _chromeSubmittedH == h)
+                && ChromeSubmissionMatches(w, h) && NativeMethods.IsWindowVisible(_chrome.Handle))
             {
                 NativeMethods.RECT dirty = dirtyRect.Value;
                 GCHandle hDst = GCHandle.Alloc(dst, GCHandleType.Pinned);
@@ -4386,8 +4487,14 @@ namespace AppHopper
             if (!updated)
             {
                 bool ulw = NativeMethods.UpdateLayeredWindow(_chrome.Handle, screenDc, ref dst, ref size, _chromeMemDc, ref src, 0, ref blend, NativeMethods.ULW_ALPHA);
-                if (!ulw) { Log("NativeMethods.UpdateLayeredWindow failed err=" + Marshal.GetLastWin32Error()); return; }
+                if (!ulw)
+                {
+                    _chromeSubmittedOnce = false;
+                    Log("NativeMethods.UpdateLayeredWindow failed err=" + Marshal.GetLastWin32Error());
+                    return;
+                }
                 _chromeSubmittedOnce = true;
+                _chromeSubmittedHwnd = _chrome.Handle;
                 _chromeSubmittedX = dst.X; _chromeSubmittedY = dst.Y; _chromeSubmittedW = w; _chromeSubmittedH = h;
             }
             if (showWindow && (!_chrome.Visible || !NativeMethods.IsWindowVisible(_chrome.Handle)))
@@ -4489,6 +4596,7 @@ namespace AppHopper
                     // so a fast double-tap still advances two apps.
                     _pendingStart = true;
                     _pendingReverse = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                    _hookEventTime = s.time;
                     _tabHookDown = true;
                     _tabPassedDown = false;
                     return (IntPtr)1;
@@ -4503,7 +4611,7 @@ namespace AppHopper
                             : Post(reverse ? NativeMethods.WM_APP_PREV : NativeMethods.WM_APP_NEXT);
                         if (posted)
                         {
-                            _hookEventTime = s.time;
+                            if (!_session) _hookEventTime = s.time;
                             _tabHookDown = true;
                             return (IntPtr)1;
                         }
@@ -5527,14 +5635,19 @@ namespace AppHopper
                     _healthLogPath = Path.Combine(directory, "health.log");
                     HealthLog("previous run");
                     HealthLog("next run");
+                    Check(FlushHealthLog(2000), "health log writer did not drain");
                     string both = File.ReadAllText(_healthLogPath);
-                    Check(both.Contains("previous run") && both.Contains("next run"), "previous run was overwritten");
+                    Check(both.IndexOf("previous run", StringComparison.Ordinal) >= 0
+                        && both.IndexOf("next run", StringComparison.Ordinal) > both.IndexOf("previous run", StringComparison.Ordinal),
+                        "health log records were lost or reordered");
                     File.WriteAllText(_healthLogPath, new string('x', (int)MaxHealthLogBytes));
                     HealthLog("after rotation");
+                    Check(FlushHealthLog(2000), "health log writer did not drain after rotation");
                     Check(new FileInfo(_healthLogPath + ".1").Length == MaxHealthLogBytes, "previous file not rotated");
                     Check(File.ReadAllText(_healthLogPath).Contains("after rotation"), "new event was lost");
                     File.WriteAllText(_healthLogPath, new string('y', (int)MaxHealthLogBytes));
                     HealthLog("second rotation");
+                    Check(FlushHealthLog(2000), "health log writer did not drain after second rotation");
                     Check(File.Exists(_healthLogPath + ".2") && new FileInfo(_healthLogPath).Length < MaxHealthLogBytes,
                         "rotation did not retain bounded history");
                 }
@@ -5881,6 +5994,36 @@ namespace AppHopper
                     }
                 }
                 finally { _mru.Clear(); _mru.AddRange(saved); _observedForeground = savedObserved; }
+            });
+
+            Test("a rapid return through a selectable window keeps it next in the cycle", delegate
+            {
+                var saved = new List<ForegroundWindow>(_mru);
+                var observed = _observedForeground;
+                bool hadWatermark = _hasForegroundWatermark;
+                try
+                {
+                    using (var a = new GroupingTestForm())
+                    using (var b = new GroupingTestForm())
+                    {
+                        a.Show(); b.Show(); Application.DoEvents();
+                        _mru.Clear();
+                        _hasForegroundWatermark = false;
+                        _observedForeground = CaptureForeground(a.Handle, 100);
+                        Check(AltTabIneligibilityReason(b.Handle) == null, "fixture is not selectable");
+                        HandleForegroundEvent(b.Handle, 150, 200, false);
+                        HandleForegroundEvent(a.Handle, 200, 200, false);
+                        var prior = new AppEntry { ReprHwnd = b.Handle };
+                        RankForegroundHistory(new List<AppEntry> { prior });
+                        Check(prior.Mru == 0, "the last used window fell back to Z-order after a rapid return");
+                    }
+                }
+                finally
+                {
+                    _mru.Clear(); _mru.AddRange(saved);
+                    _observedForeground = observed;
+                    _hasForegroundWatermark = hadWatermark;
+                }
             });
 
             Test("activation history compares normalized windows", delegate
@@ -6704,6 +6847,36 @@ namespace AppHopper
                                 throw new Exception("incremental 1->0 differed from full render at byte " + k
                                     + " (pixel " + ((k / 4) % _chromeW) + "," + ((k / 4) / _chromeW)
                                     + " ch=" + (k % 4) + ": inc=" + incBackTo0[k] + " vs full=" + fullAt0[k] + ")");
+
+                        RevealOverlay();
+                        HideOverlay();
+                        Check(_chromePageValid && _chromeSubmittedOnce,
+                            "closing an unchanged page discarded its ready-to-show chrome");
+                        _apps[0].Thumb = new IntPtr(11);
+                        _apps[1].Thumb = new IntPtr(12);
+                        _apps[3].Thumb = new IntPtr(14);
+                        Check(ChromePageMatches(), "new thumbnail handles prevented reuse of the same chrome");
+                        RenderChrome(!ChromePageMatches(), false);
+                        RevealOverlay();
+                        Check(NativeMethods.IsWindowVisible(hp) && NativeMethods.IsWindowVisible(hc),
+                            "the cached chrome could not be shown again");
+
+                        string originalTitle = _apps[0].Title;
+                        _apps[0].Title = "Renamed window";
+                        Check(!ChromePageMatches(), "renamed window reused stale chrome");
+                        _apps[0].Title = originalTitle;
+                        Icon originalIcon = _apps[0].Icon;
+                        _apps[0].Icon = SystemIcons.Shield;
+                        Check(!ChromePageMatches(), "updated icon reused stale chrome");
+                        _apps[0].Icon = originalIcon;
+                        IntPtr originalThumb = _apps[0].Thumb;
+                        _apps[0].Thumb = IntPtr.Zero;
+                        Check(!ChromePageMatches(), "missing preview reused the old preview hole");
+                        _apps[0].Thumb = originalThumb;
+                        var first = _apps[0];
+                        _apps[0] = _apps[1];
+                        _apps[1] = first;
+                        Check(!ChromePageMatches(), "reordered cards reused the previous order on screen");
                     }
                 }
                 finally
@@ -7125,6 +7298,7 @@ namespace AppHopper
             }
             icon.Visible = false;
             if (_log != null) _log.Dispose();
+            FlushHealthLog(500);
         }
     }
 }
