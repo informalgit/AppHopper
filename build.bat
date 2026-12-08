@@ -13,6 +13,7 @@ if errorlevel 1 (
 )
 
 set "RESULT=1"
+for /f "tokens=2 delims=," %%S in ('whoami /user /fo csv /nh 2^>nul') do set "USERSID=%%~S"
 set "TARGET=%~dp0AppHopper.exe"
 if exist "%TARGET%\" goto target_is_directory
 
@@ -23,7 +24,10 @@ rem installed binary and any running instance exactly as they were.
 set "BUILD=%~dp0AppHopper.build-%RANDOM%-%RANDOM%.exe"
 if exist "%BUILD%" goto choose_build
 
-"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -target:winexe -platform:anycpu -optimize+ -win32manifest:app.manifest -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:Microsoft.CSharp.dll -out:"%BUILD%" AppHopper.cs
+set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if not exist "%CSC%" set "CSC=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+if not exist "%CSC%" goto compiler_missing
+"%CSC%" -nologo -target:winexe -platform:anycpu -optimize+ -win32manifest:app.manifest -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:Microsoft.CSharp.dll -out:"%BUILD%" AppHopper.cs
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" goto compile_failed
 if not exist "%BUILD%" (
@@ -42,7 +46,7 @@ if defined APPHOPPER_BUILD_SKIP_STOP goto promote_target
 call :is_running
 if "%RUNNING%"=="0" goto promote_target
 echo [INFO] Stopping the running AppHopper instance...
-taskkill /IM AppHopper.exe /F >nul 2>&1
+powershell -NoProfile -Command "$t=[IO.Path]::GetFullPath('%TARGET%'); Get-CimInstance Win32_Process -Filter \"Name='AppHopper.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq $t) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 call :is_running
 if "%RUNNING%"=="0" goto stopped_ok
 rem Only the tasks this product registers start with "\AppHopper-". Matching
@@ -98,6 +102,11 @@ echo.
 echo [OK] AppHopper.exe built successfully.
 echo [INFO] Start AppHopper when you are ready to test the new build.
 set "RESULT=0"
+goto finish
+
+:compiler_missing
+set "RESULT=1"
+echo [FAIL] Could not find csc.exe under %SystemRoot%\Microsoft.NET\Framework64 or Framework (v4.0.30319^).
 goto finish
 
 :compile_failed
@@ -183,12 +192,17 @@ exit /b %RESULT%
 
 :is_running
 set "RUNNING=0"
-"%SystemRoot%\System32\tasklist.exe" /FI "IMAGENAME eq AppHopper.exe" 2>nul | "%SystemRoot%\System32\find.exe" /I "AppHopper.exe" >nul
+powershell -NoProfile -Command "$t=[IO.Path]::GetFullPath('%TARGET%'); if (Get-CimInstance Win32_Process -Filter \"Name='AppHopper.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq $t) }) { exit 0 } else { exit 1 }"
 if not errorlevel 1 set "RUNNING=1"
 exit /b 0
 
 :end_task
 set "TASK=%~1"
+rem Only this user's task for this exact executable may be ended: the
+rem task name embeds the owner SID and its XML command is our target.
+if defined USERSID if /I not "%TASK%"=="\AppHopper-%USERSID%" exit /b 0
 if /I not "%TASK:~0,11%"=="\AppHopper-" exit /b 0
+schtasks /query /tn "%TASK%" /xml 2>nul | findstr /I /C:"<Command>%TARGET%</Command>" >nul
+if errorlevel 1 exit /b 0
 schtasks /end /tn "%TASK%" >nul 2>&1
 exit /b 0

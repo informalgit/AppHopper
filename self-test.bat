@@ -7,7 +7,14 @@ setlocal
 set "BUILD=%TEMP%\AppHopper-selftest-%RANDOM%-%RANDOM%.exe"
 rem No app.manifest here on purpose: the suite needs no elevation, so it can
 rem run next to the always-elevated installed instance without a UAC prompt.
-"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -target:exe -platform:anycpu -optimize+ -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:Microsoft.CSharp.dll -out:"%BUILD%" AppHopper.cs
+set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if not exist "%CSC%" set "CSC=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+if not exist "%CSC%" (
+  echo [FAIL] Could not find csc.exe under %SystemRoot%\Microsoft.NET\Framework64 or Framework ^(v4.0.30319^).
+  set "RESULT=1"
+  goto cleanup
+)
+"%CSC%" -nologo -target:exe -platform:anycpu -optimize+ -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:Microsoft.CSharp.dll -out:"%BUILD%" AppHopper.cs
 if errorlevel 1 (
   set "RESULT=%errorlevel%"
   goto cleanup

@@ -67,6 +67,12 @@ namespace AppHopper
         public const uint INPUT_KEYBOARD = 1;
         public const int VK_LWIN = 0x5B;
         public const int VK_RWIN = 0x5C;
+        public const int VK_CONTROL = 0x11;
+        public const int VK_LCONTROL = 0xA2;
+        public const int VK_RCONTROL = 0xA3;
+        public const int VK_LSHIFT = 0xA0;
+        public const int VK_RSHIFT = 0xA1;
+        public const int VK_F24 = 0x87;
         public const int VK_SHIFT = 0x10;
         public const int VK_ESCAPE = 0x1B;
         public const int GWL_EXSTYLE = -20;
@@ -220,6 +226,16 @@ namespace AppHopper
         public struct LASTINPUTINFO { public uint cbSize, dwTime; }
         [DllImport("user32.dll")]
         public static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        public struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public long CreationTime, LastAccessTime, LastWriteTime;
+            public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks;
+            public uint FileIndexHigh, FileIndexLow;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetFileInformationByHandle(IntPtr hFile, ref BY_HANDLE_FILE_INFORMATION info);
         [DllImport("wtsapi32.dll", SetLastError = true)]
         public static extern bool WTSRegisterSessionNotification(IntPtr hwnd, uint flags);
         [DllImport("wtsapi32.dll")]
@@ -602,6 +618,15 @@ namespace AppHopper
             return reverse ? count - 1 : (fgPinned ? 1 : 0);
         }
 
+        // Only a plain Alt+Tab (with optional Shift) is ours to capture.
+        // Ctrl+Alt+Tab is a native shell variant that keeps its switcher
+        // open after the modifiers are released, and Win+Tab belongs to
+        // Task View; taking either breaks the platform input contract.
+        public static bool ShouldCaptureTab(bool altDown, bool ctrlDown, bool winDown)
+        {
+            return altDown && !ctrlDown && !winDown;
+        }
+
 
         // The pinned entry (the current one) sorts first, then the switcher's
         // own activation history (most recent first), then non-topmost apps by
@@ -841,6 +866,8 @@ namespace AppHopper
         const int HookProbeTimeoutMs = 1500;
         const int HookProbeIntervalMs = 2000;
         static long _nextHookProbeAt;
+        static long _hookKeysDownSince;
+        const long HookRecoveryKeysBlockMs = 2000;
         static uint _lastCheckedInputTime, _lastProbeInputTime;
         static string _hookRecoveryReason;
         static bool _hookAwaitingVerification;
@@ -908,6 +935,33 @@ namespace AppHopper
             }
         }
 
+        // An elevated process must not follow a planted junction, symlink
+        // or hard link into appending/rotating an unrelated file. Only a
+        // positively identified unsafe target drops the line; diagnostics
+        // keep working when the check itself cannot run.
+        static bool UnsafeLogFile(string path)
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return true;
+                using (var handle = NativeMethods.CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x80, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) return false;
+                    var info = new NativeMethods.BY_HANDLE_FILE_INFORMATION();
+                    if (NativeMethods.GetFileInformationByHandle(handle.DangerousGetHandle(), ref info)
+                        && info.NumberOfLinks > 1) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static bool UnsafeLogDirectory(string dir)
+        {
+            try { return (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0; }
+            catch { return false; }
+        }
+
         static void WriteHealthLog(string path, string line)
         {
             try
@@ -915,9 +969,13 @@ namespace AppHopper
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !string.Equals(_healthLogDirReady, dir, StringComparison.OrdinalIgnoreCase))
                 {
+                    if (Directory.Exists(dir) && UnsafeLogDirectory(dir)) return;
                     Directory.CreateDirectory(dir);
+                    if (UnsafeLogDirectory(dir)) return;
                     _healthLogDirReady = dir;
                 }
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir) && UnsafeLogDirectory(dir)) return;
+                if (File.Exists(path) && UnsafeLogFile(path)) return;
                 if (File.Exists(path) && new FileInfo(path).Length >= MaxHealthLogBytes)
                 {
                     File.Delete(path + ".2");
@@ -936,6 +994,7 @@ namespace AppHopper
             _hookRecoveryReason = reason;
             _hookProbeSentAt = -1;
             _nextHookProbeAt = 0;
+            _hookKeysDownSince = 0;
             HealthLog("recovery requested: " + reason);
         }
 
@@ -947,11 +1006,23 @@ namespace AppHopper
             return true;
         }
 
+        // Only keys that can be part of a swallowed handoff (Alt, Tab,
+        // Shift, Ctrl, Win) and the F24 remote trigger may defer hook
+        // recovery, between a swallowed key down and its matching up.
+        // Mouse buttons and unrelated keys no longer block recovery, and
+        // HookHealthTick bounds even these deferrals in time.
+        static readonly int[] RecoveryBlockingKeys =
+        {
+            NativeMethods.VK_TAB, NativeMethods.VK_MENU, NativeMethods.VK_LMENU,
+            NativeMethods.VK_RMENU, NativeMethods.VK_SHIFT, NativeMethods.VK_LSHIFT,
+            NativeMethods.VK_RSHIFT, NativeMethods.VK_CONTROL, NativeMethods.VK_LCONTROL,
+            NativeMethods.VK_RCONTROL, NativeMethods.VK_LWIN, NativeMethods.VK_RWIN,
+            NativeMethods.VK_F24
+        };
+
         static bool HookKeysDown()
         {
-            // Do not release a real F24 or re-install between a swallowed key
-            // down and its matching up, including remote modifier sequences.
-            for (int key = 1; key < 256; key++)
+            foreach (int key in RecoveryBlockingKeys)
                 if ((NativeMethods.GetAsyncKeyState(key) & 0x8000) != 0) return true;
             return false;
         }
@@ -971,6 +1042,7 @@ namespace AppHopper
             _hookGeneration++;
             _hookAwaitingVerification = true;
             _tabHookDown = _tabPassedDown = _pendingStart = _pendingReverse = false;
+            _hookKeysDownSince = 0;
             HealthLog("hook installed generation=" + _hookGeneration + " reason=" + reason + "; awaiting input callback");
             return true;
         }
@@ -1006,7 +1078,14 @@ namespace AppHopper
                 _hookDesktopUnavailable = false;
                 RequestHookRecovery("input desktop available again");
             }
-            if (HookKeysDown()) return;
+            if (HookKeysDown())
+            {
+                if (_hookKeysDownSince == 0) _hookKeysDownSince = now;
+                if (now - _hookKeysDownSince < HookRecoveryKeysBlockMs) return;
+                HealthLog("hook recovery proceeding despite keys held down");
+                _hookKeysDownSince = now;
+            }
+            else _hookKeysDownSince = 0;
             if (_hookProbeSentAt >= 0)
             {
                 if (_hookProbeSeen)
@@ -1782,6 +1861,43 @@ namespace AppHopper
         // dictionary lookup. Entries are owned by the cache, NEVER disposed
         // by a session.
         static Dictionary<string, Icon> _iconCache = new Dictionary<string, Icon>(StringComparer.OrdinalIgnoreCase);
+        const int MaxIconCacheEntries = 512;
+        static readonly Queue<string> _iconCacheOrder = new Queue<string>();
+
+        // Bound the per-exe cache (and the HICON copies behind it) for
+        // arbitrarily long uptimes. Eviction never touches an icon the
+        // current session is displaying; evicted handles are destroyed
+        // because every cached icon wraps a copy we own (CopyIconSafe or
+        // a Clone), never another process's live handle.
+        static void TrimIconCache()
+        {
+            if (_iconCache.Count < MaxIconCacheEntries) return;
+            var inUse = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in _apps) if (entry.Exe != null) inUse.Add(entry.Exe);
+            int attempts = _iconCacheOrder.Count;
+            while (_iconCache.Count >= MaxIconCacheEntries && attempts-- > 0)
+            {
+                string oldest = _iconCacheOrder.Dequeue();
+                Icon icon;
+                if (!_iconCache.TryGetValue(oldest, out icon)) continue;
+                if (inUse.Contains(oldest)) { _iconCacheOrder.Enqueue(oldest); continue; }
+                _iconCache.Remove(oldest);
+                EvictIcon(icon);
+            }
+        }
+
+        static void EvictIcon(Icon icon)
+        {
+            if (icon == null) return;
+            Bitmap cached;
+            if (_iconBitmapCache.TryGetValue(icon, out cached))
+            {
+                _iconBitmapCache.Remove(icon);
+                if (cached != null) cached.Dispose();
+            }
+            try { if (icon.Handle != IntPtr.Zero) NativeMethods.DestroyIcon(icon.Handle); }
+            catch { }
+        }
         // UI-thread-only cache of pre-scaled 96-DPI premultiplied bitmaps per Icon.
         // Avoids paying GDI/HICON conversion in Graphics.DrawIcon on every frame.
         static readonly Dictionary<Icon, Bitmap> _iconBitmapCache = new Dictionary<Icon, Bitmap>();
@@ -1870,7 +1986,22 @@ namespace AppHopper
                     _msg.BeginInvoke((Action)delegate
                     {
                         _iconsPending.Remove(request.Exe);
+                        Icon replaced;
+                        bool isNew = !_iconCache.TryGetValue(request.Exe, out replaced);
+                        if (!isNew && !object.ReferenceEquals(replaced, completed))
+                        {
+                            // Reloaded icon: the session entry is switched
+                            // to the new icon below before anything paints.
+                            Bitmap stale;
+                            if (_iconBitmapCache.TryGetValue(replaced, out stale))
+                            {
+                                _iconBitmapCache.Remove(replaced);
+                                if (stale != null) stale.Dispose();
+                            }
+                            try { if (replaced.Handle != IntPtr.Zero) NativeMethods.DestroyIcon(replaced.Handle); } catch { }
+                        }
                         _iconCache[request.Exe] = completed;
+                        if (isNew) { _iconCacheOrder.Enqueue(request.Exe); TrimIconCache(); }
                         if (_iconBitmapSize > 0) GetIconBitmap(completed, _iconBitmapSize);
                         bool changed = false;
                         foreach (var entry in _apps)
@@ -1957,8 +2088,21 @@ namespace AppHopper
                     string clickedKey = _pendingCommitKey;
                     _pendingCommitKey = null;
                     if (clickedKey != null)
+                    {
+                        // The clicked card may have been refreshed away
+                        // between the down and this message. Cancelling is
+                        // the only safe outcome: falling back to the raw
+                        // slot index could commit to a different window now
+                        // occupying that slot.
+                        bool found = false;
                         for (int i = 0; i < _apps.Count; i++)
-                            if (_apps[i].Key == clickedKey) { wanted = i; break; }
+                            if (_apps[i].Key == clickedKey) { wanted = i; found = true; break; }
+                        if (!found)
+                        {
+                            Log("  commit-at cancelled: clicked card no longer present");
+                            break;
+                        }
+                    }
                     if (wanted < 0 || wanted >= _apps.Count) { Log("  commit-at index out of range: " + wanted); break; }
                     Log("  commit-at slot=" + wanted + " key=" + LogText(clickedKey));
                     _index = wanted;
@@ -2803,26 +2947,11 @@ namespace AppHopper
                 IntPtr entryTarget = app.ReprHwnd;
                 IntPtr target = ResolveActivationTarget(entryTarget);
                 string targetExe = app.Exe;
-                if (_apps.Count == 1)
-                {
-                    // Nothing to switch to: the only card is the app the user is
-                    // already in. Close the overlay and leave the foreground
-                    // untouched, so Alt+Tab cannot move between that app's own
-                    // windows the way the native switcher did.
-                    // Starting a new cycle supersedes an activation still
-                    // waiting on a previously unresponsive target; otherwise
-                    // EndSession() would drop the mouse observer that cancels
-                    // that stale request and it could steal focus later.
-                    CancelDeferredActivation();
-                    HideOverlay();
-                    EndSession();
-                    HealthLog("activation-trace result target=0x" + target.ToInt64().ToString("X")
-                        + " foreground=0x" + NativeMethods.GetForegroundWindow().ToInt64().ToString("X")
-                        + " skipped=single-app");
-                    Log("commit -> no target: single app in cycle, staying on 0x"
-                        + target.ToInt64().ToString("X"));
-                    return;
-                }
+                // No single-card shortcut: with one card the foreground
+                // check below decides. The card may be the only other
+                // window (foreground not in the cycle), and that switch
+                // must happen; when it is the current app, the check
+                // already leaves the foreground untouched.
                 if (ForegroundIs(target) && !NativeMethods.IsIconic(target))
                 {
                     CancelDeferredActivation();
@@ -2933,7 +3062,7 @@ namespace AppHopper
             }
             finally
             {
-                if (!_session && !_deferredPending) UninstallMouseHook();
+                if (!_session && !_deferredPending && !_swallowMouseUp) UninstallMouseHook();
                 FinishForegroundHandoff();
                 // Replay a Tab the hook swallowed while this commit was in
                 // flight. Posted, not called, so the pump runs it only after
@@ -3041,8 +3170,10 @@ namespace AppHopper
             }
             if (_refreshTimer != null) _refreshTimer.Stop();
             if (_iconRefreshTimer != null) _iconRefreshTimer.Stop();
-            if (keepMouseHook) _swallowMouseUp = false;
-            else UninstallMouseHook();
+            // Keep the mouse hook when a swallowed down still owes us its
+            // up (or a deferred activation owes us its observer); the
+            // latch is consumed or expires in MouseHookProc.
+            if (!keepMouseHook && !_swallowMouseUp) UninstallMouseHook();
             HideOverlay();
             foreach (var e in _apps)
             {
@@ -4589,6 +4720,13 @@ namespace AppHopper
                 || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0;
         }
 
+        static bool CtrlDown()
+        {
+            return (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LCONTROL) & 0x8000) != 0
+                || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RCONTROL) & 0x8000) != 0
+                || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+        }
+
         // A Tab swallowed during a commit (see KbHookProc). Commit replays it
         // as a fresh session once the hand-over finishes, so a fast double-tap
         // advances two apps instead of losing the second gesture - and, just
@@ -4637,7 +4775,8 @@ namespace AppHopper
                 // it. Swallow the gesture here instead: the down is latched
                 // exactly like a normal session Tab, and the release block
                 // above consumes its matching up.
-                if (_enabled && _committing && s.vkCode == NativeMethods.VK_TAB && !up)
+                if (_enabled && _committing && s.vkCode == NativeMethods.VK_TAB && !up
+                    && Logic.ShouldCaptureTab((s.flags & NativeMethods.LLKHF_ALTDOWN) != 0 || AltDown(), CtrlDown(), WinDown()))
                 {
                     // Remember the gesture rather than dropping it: Commit
                     // replays it as a fresh session once the hand-over ends,
@@ -4652,7 +4791,7 @@ namespace AppHopper
                 if (_enabled && !_committing)
                 {
                     if (s.vkCode == NativeMethods.VK_TAB && !up
-                        && ((s.flags & NativeMethods.LLKHF_ALTDOWN) != 0 || AltDown()) && !WinDown())
+                        && Logic.ShouldCaptureTab((s.flags & NativeMethods.LLKHF_ALTDOWN) != 0 || AltDown(), CtrlDown(), WinDown()))
                     {
                         bool reverse = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
                         bool posted = !_session ? PostAt(NativeMethods.WM_APP_START, reverse ? 1 : 0)
@@ -4670,7 +4809,8 @@ namespace AppHopper
                         return (IntPtr)1;
                     }
                     if (_session && up && (s.vkCode == NativeMethods.VK_MENU
-                        || s.vkCode == NativeMethods.VK_LMENU || s.vkCode == NativeMethods.VK_RMENU))
+                        || s.vkCode == NativeMethods.VK_LMENU || s.vkCode == NativeMethods.VK_RMENU)
+                        && !AltDown())
                         Post(NativeMethods.WM_APP_COMMIT);
                 }
                 if (s.vkCode == NativeMethods.VK_TAB && !up) _tabPassedDown = true;
@@ -4702,6 +4842,24 @@ namespace AppHopper
                 }
                 else CancelDeferredActivation();
             }
+            // A click-swallowed down must have its up swallowed even when
+            // the posted commit/cancel already ended the session (and would
+            // otherwise have uninstalled this hook). The latch therefore
+            // lives outside the session gate and expires after 5 s.
+            if (nCode >= 0 && _swallowMouseUp)
+            {
+                if (wParam.ToInt32() == NativeMethods.WM_LBUTTONUP)
+                {
+                    _swallowMouseUp = false;
+                    if (!_session && !_deferredPending) UninstallMouseHook();
+                    return (IntPtr)1;
+                }
+                if (unchecked(Environment.TickCount - _swallowMouseUpAt) > 5000)
+                {
+                    _swallowMouseUp = false;
+                    if (!_session && !_deferredPending) UninstallMouseHook();
+                }
+            }
             if (nCode >= 0 && _session && _enabled)
             {
                 int msg = wParam.ToInt32();
@@ -4720,6 +4878,7 @@ namespace AppHopper
                             // unswallowed up would land in a window that never
                             // saw the press and could read it as a click.
                             _swallowMouseUp = true;
+                            _swallowMouseUpAt = Environment.TickCount;
                             _pendingCommitKey = _pageStart + slot < _apps.Count
                                 ? _apps[_pageStart + slot].Key : null;
                             PostAt(NativeMethods.WM_APP_COMMITAT, _pageStart + slot);
@@ -4728,6 +4887,7 @@ namespace AppHopper
                         return IntPtr.Zero;   // panel background: ignore
                     }
                     _swallowMouseUp = true;   // outside click: commit is cancelled, up still belongs to us
+                    _swallowMouseUpAt = Environment.TickCount;
                     Post(NativeMethods.WM_APP_CANCEL);
                     return (IntPtr)1;         // swallow outside clicks
                 }
@@ -4749,6 +4909,7 @@ namespace AppHopper
         // Set when the overlay consumed a left button down; its matching up is
         // consumed too so it cannot reach the window the commit just activated.
         static bool _swallowMouseUp;
+        static int _swallowMouseUpAt;
 
         // Hit-test rect of the overlay, in physical screen coordinates. The
         // mouse hook compares against it; it has to follow a relayout (a
@@ -4862,18 +5023,47 @@ namespace AppHopper
                 try
                 {
                     return ((dynamic)task).Enabled
+                        && IsProtectedExecutablePath(_exe)
                         && Matches((string)((dynamic)task).Xml, _exe, _sid);
                 }
                 finally { Marshal.ReleaseComObject(task); }
+            }
+
+            // The logon task runs at HighestAvailable with no UAC prompt, so
+            // the exe and its directory must not be writable by untrusted
+            // users: anyone who can replace the file would get an elevated
+            // launch at the victim's next logon. Registration-time checks
+            // are complemented by Enabled() re-checking current ACLs.
+            internal static bool IsProtectedExecutablePath(string exe)
+            {
+                try
+                {
+                    string full = Path.GetFullPath(exe);
+                    if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return false;
+                    for (string current = Path.GetDirectoryName(full); current != null; current = Path.GetDirectoryName(current))
+                    {
+                        if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
+                        if (Path.GetDirectoryName(current) == null) break;
+                    }
+                    if (!HasProtectedAcl(File.GetAccessControl(full))) return false;
+                    string dir = Path.GetDirectoryName(full);
+                    if (dir == null || !HasProtectedAcl(Directory.GetAccessControl(dir))) return false;
+                    return true;
+                }
+                catch { return false; }
             }
 
             internal void Set(bool add)
             {
                 if (add)
                 {
-                    // Only SYSTEM/administrators may modify the task. The
-                    // chosen executable path is explicitly authorized here;
-                    // portable users must keep that executable trustworthy.
+                    if (!IsProtectedExecutablePath(_exe))
+                        throw new UnauthorizedAccessException(
+                            "Start with Windows requires AppHopper to run from an administrator-protected folder "
+                            + "(for example under Program Files), so the logon task cannot be replaced by another user.");
+                    // Only SYSTEM/administrators may modify the task, and
+                    // IsProtectedExecutablePath above ensures only they can
+                    // replace the executable the task will elevate.
                     object task = ((dynamic)_folder).RegisterTask(_name, Xml(_exe, _sid),
                         6 /*CREATE_OR_UPDATE*/, _sid, null, 3 /*INTERACTIVE_TOKEN*/,
                         "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
@@ -5310,6 +5500,9 @@ namespace AppHopper
                     target = Path.GetFullPath(args[3]);
                     directories = LockTargetDirectories(target);
                     if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0) throw new IOException("The target is redirected.");
+                    if (!HasProtectedAcl(File.GetAccessControl(target))
+                        || !HasProtectedAcl(Directory.GetAccessControl(Path.GetDirectoryName(target))))
+                        throw new UnauthorizedAccessException("The update target is not in an administrator-protected location.");
                     parent = Process.GetProcessById(int.Parse(args[1]));
                     if (parent.StartTime.Ticks != long.Parse(args[2])
                         || !string.Equals(parent.MainModule.FileName, target, StringComparison.OrdinalIgnoreCase)
@@ -5354,6 +5547,9 @@ namespace AppHopper
                         child = Start(target, "--update-started " + args[6] + LaunchArguments(flags));
                         if (!started.WaitOne(15000) || child.HasExited)
                             throw new IOException("The new version did not complete startup.");
+                        System.Threading.Thread.Sleep(1000);
+                        if (child.HasExited)
+                            throw new IOException("The new version exited during the stability window.");
                         File.Delete(backup);
                     }
                 }
@@ -6502,6 +6698,53 @@ namespace AppHopper
                 }
             });
 
+            Test("tab capture requires alt without ctrl or win", delegate
+            {
+                Check(Logic.ShouldCaptureTab(true, false, false), "plain Alt+Tab not captured");
+                Check(!Logic.ShouldCaptureTab(false, false, false), "plain Tab captured");
+                Check(!Logic.ShouldCaptureTab(true, true, false), "Ctrl+Alt+Tab captured");
+                Check(!Logic.ShouldCaptureTab(true, false, true), "Win+Tab captured");
+                Check(!Logic.ShouldCaptureTab(true, true, true), "Ctrl+Win+Tab captured");
+            });
+
+            Test("autostart rejects an executable in a user-writable temp folder", delegate
+            {
+                Check(!StartupTask.IsProtectedExecutablePath(
+                    Path.Combine(Path.GetTempPath(), "AppHopper-test.exe")),
+                    "temp exe accepted for elevated autostart");
+                Check(!StartupTask.IsProtectedExecutablePath(
+                    Path.Combine(Path.GetTempPath(), "missing-dir", "AppHopper.exe")),
+                    "missing temp exe accepted for elevated autostart");
+            });
+
+            Test("icon cache evicts beyond the entry cap", delegate
+            {
+                var savedCache = _iconCache;
+                var savedOrder = new Queue<string>(_iconCacheOrder);
+                try
+                {
+                    _iconCache = new Dictionary<string, Icon>(StringComparer.OrdinalIgnoreCase);
+                    _iconCacheOrder.Clear();
+                    for (int i = 0; i < MaxIconCacheEntries + 64; i++)
+                    {
+                        string exe = "test" + i + ".exe";
+                        _iconCache[exe] = (Icon)SystemIcons.Application.Clone();
+                        _iconCacheOrder.Enqueue(exe);
+                    }
+                    TrimIconCache();
+                    Check(_iconCache.Count <= MaxIconCacheEntries,
+                        "icon cache grew past cap: " + _iconCache.Count);
+                    foreach (var icon in _iconCache.Values)
+                        try { icon.Dispose(); } catch { }
+                }
+                finally
+                {
+                    _iconCache = savedCache;
+                    _iconCacheOrder.Clear();
+                    foreach (string key in savedOrder) _iconCacheOrder.Enqueue(key);
+                }
+            });
+
             Test("native replay preserves the physical modifiers", delegate
             {
                 foreach (bool addAlt in new bool[] { false, true })
@@ -7211,7 +7454,9 @@ namespace AppHopper
             {
                 try
                 {
-                    _log = new StreamWriter(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "apphopper.log"), false, new UTF8Encoding(false));
+                    string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "apphopper.log");
+                    if (!UnsafeLogFile(logPath))
+                        _log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                     _logBytes = 0;
                     Log("AppHopper v" + AppVersion + " starting, pid " + Process.GetCurrentProcess().Id);
                 }
@@ -7345,10 +7590,22 @@ namespace AppHopper
             exitTimer.Start();
             if (updateSignal != null)
             {
-                // The event is created by the update helper, not here; a stale
-                // or malformed --update-started must not brick startup.
-                try { Updates.SignalStarted(updateSignal); }
-                catch (Exception ex) { HealthLog("update-started signal failed: " + ex.Message); }
+                // Signal only after the message pump is running: a timer
+                // tick proves Application.Run has started processing, unlike
+                // the pre-Run point used before, where a crash before the
+                // first pump still counted as a successful update and the
+                // helper deleted the rollback backup. The event is created
+                // by the update helper, not here; a stale or malformed
+                // --update-started must not brick startup.
+                var signalTimer = new System.Windows.Forms.Timer { Interval = 500 };
+                signalTimer.Tick += delegate
+                {
+                    signalTimer.Stop();
+                    signalTimer.Dispose();
+                    try { Updates.SignalStarted(updateSignal); }
+                    catch (Exception ex) { HealthLog("update-started signal failed: " + ex.Message); }
+                };
+                signalTimer.Start();
             }
 
             var warmupTimer = new System.Windows.Forms.Timer { Interval = 150 };
