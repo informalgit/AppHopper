@@ -1142,6 +1142,7 @@ namespace AppHopper
         // Polls for windows that disappeared while the overlay is up. Only
         // runs during a session; see RefreshTick.
         static System.Windows.Forms.Timer _refreshTimer;
+        static System.Windows.Forms.Timer _sessionWatchdog;
 
         // Human-facing version, read from the assembly attribute.
         // [assembly: AssemblyInformationalVersion] attribute at the top of
@@ -2494,7 +2495,7 @@ namespace AppHopper
 
             _sessionForeground = fg;
             _sessionForegroundExe = fgExe;
-            _session = true;
+            SetSessionActive(true);
             if (_hookGestureGeneration != _hookGeneration)
             {
                 _hookGestureGeneration = _hookGeneration;
@@ -2784,7 +2785,7 @@ namespace AppHopper
             // ForceForeground's DoEvents) can run a second teardown underneath
             // us. Window Hopper achieves the same by killing its timer as the
             // first act of Commit. _committing stays as belt-and-braces.
-            _session = false;
+            SetSessionActive(false);
             _committing = true;
             _handoffLastReleaseTime = 0;
             _handoffInterveningInput = false;
@@ -3007,11 +3008,27 @@ namespace AppHopper
         }
 
 
+        static System.Windows.Forms.Timer CreateSessionWatchdog()
+        {
+            var timer = new System.Windows.Forms.Timer { Interval = 30 };
+            timer.Tick += delegate
+            {
+                if (_session && !AltDown()) Commit();
+            };
+            return timer;
+        }
+
+        static void SetSessionActive(bool active)
+        {
+            _session = active;
+            if (_sessionWatchdog != null) _sessionWatchdog.Enabled = active;
+        }
+
         static void EndSession(bool keepMouseHook = false)
         {
             // Reentrancy guard first: the watchdog timer must not re-enter
             // Commit/Cancel while we tear down.
-            _session = false;
+            SetSessionActive(false);
             if (_moveCount > 0)
             {
                 double freq = Stopwatch.Frequency > 0 ? Stopwatch.Frequency : 1.0;
@@ -5521,6 +5538,31 @@ namespace AppHopper
         {
             _testFailures = 0;
             _hookProc = KbHookProc;
+            Test("Alt release watchdog stops at idle and closes a session without a release message", delegate
+            {
+                WaitForHookTestIdle();
+                using (_sessionWatchdog = CreateSessionWatchdog())
+                {
+                    try
+                    {
+                        Check(!_sessionWatchdog.Enabled, "watchdog started outside a session");
+                        SetSessionActive(true);
+                        Check(_sessionWatchdog.Enabled, "watchdog did not start with the session");
+                        var wait = Stopwatch.StartNew();
+                        while (_session && wait.ElapsedMilliseconds < 1000)
+                        {
+                            Application.DoEvents();
+                            Thread.Sleep(5);
+                        }
+                        Check(!_session && !_sessionWatchdog.Enabled, "watchdog did not return to idle after Alt was up");
+                    }
+                    finally
+                    {
+                        SetSessionActive(false);
+                        _sessionWatchdog = null;
+                    }
+                }
+            });
             Test("real removed keyboard hook is detected and recovers input callbacks", delegate
             {
                 try
@@ -7273,15 +7315,9 @@ namespace AppHopper
 
             // Watchdog: if the Alt release never arrives through the hook
             // (timeout, injection hiccup, focus race), commit anyway instead of
-            // leaving the overlay up and swallowing clicks forever. Short
-            // interval: this timer is also the worst-case latency between the
-            // user releasing Alt and the overlay disappearing.
-            var sessionWatchdog = new System.Windows.Forms.Timer { Interval = 30 };
-            sessionWatchdog.Tick += delegate
-            {
-                if (_session && !AltDown()) Commit();
-            };
-            sessionWatchdog.Start();
+            // leaving the overlay up and swallowing clicks forever. The
+            // session owns this timer so it never polls while idle.
+            _sessionWatchdog = CreateSessionWatchdog();
 
             // A nonzero handle does not prove Windows still calls the hook.
             // Parsec need not generate a WTS session notification: probe the
@@ -7342,11 +7378,11 @@ namespace AppHopper
                 _foregroundCallback = null;
             }
             _hookHealthTimer.Dispose();
-            sessionWatchdog.Dispose();
             if (_iconRefreshTimer != null) _iconRefreshTimer.Dispose();
             if (sessionNotifications) NativeMethods.WTSUnRegisterSessionNotification(hMsg);
             HealthLog("stopped");
             EndSession();
+            _sessionWatchdog.Dispose();
             DisposeChromeSurface();
             DisposeRenderCache();
             if (_shellHookMessage != 0)
