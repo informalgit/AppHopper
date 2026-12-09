@@ -3021,7 +3021,9 @@ namespace AppHopper
                 // old source in between, causing flicker and letting a slow-activating
                 // source (e.g. WebView2/Wails) land after the target and steal focus back.
                 SyncInputSource(sourceForDeferred);
+                var stageWatch = Stopwatch.StartNew();
                 ClaimForegroundForHandoff();
+                long claimTicks = stageWatch.ElapsedTicks;
                 var activateWatch = Stopwatch.StartNew();
                 bool ok = ForceForeground(target);
                 bool deferred = _lastActivationDeferred;
@@ -3041,6 +3043,7 @@ namespace AppHopper
                     }
                 }
                 HideOverlay();
+                long handoffTicks = stageWatch.ElapsedTicks;
                 if (!ok && !deferred) ok = ForegroundIs(target);   // FF's verdict can lag the real foreground; trust the latter
                 if (!ok && !deferred && _shellWakeAppId != null)
                 {
@@ -3090,9 +3093,16 @@ namespace AppHopper
                 if (ok && !deferred)
                     RememberActivation(_lastResolvedSource != IntPtr.Zero ? _lastResolvedSource : historySource,
                         _landedUwpFrame != IntPtr.Zero ? _landedUwpFrame : target);
+                // Sub-stage split of the hand-over: panel claim, the switch
+                // itself, and the post-switch landing wait. A tail sample can
+                // only be attributed to one of these once each is measured.
+                double stageMs = 1000.0 / Stopwatch.Frequency;
                 HealthLog("activation-trace result target=0x" + target.ToInt64().ToString("X")
                     + " foreground=0x" + now.ToInt64().ToString("X") + " ok=" + ok
-                    + " path=" + _lastFocusPath + " elapsed=" + activateMs);
+                    + " path=" + _lastFocusPath + " elapsed=" + activateMs
+                    + " claimMs=" + (claimTicks * stageMs).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                    + " switchMs=" + ((handoffTicks - claimTicks) * stageMs).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                    + " landMs=" + ((stageWatch.ElapsedTicks - handoffTicks) * stageMs).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
                 // activateMs covers the whole activation attempt after the
                 // overlay is already hidden: restore wait, queue attaches, the
                 // SetFocus of the selected window, retries and the bounded
@@ -7751,6 +7761,11 @@ namespace AppHopper
         [STAThread]
         static void Main(string[] args)
         {
+            // Cold-start milestones: every stage below is logged relative to
+            // process entry, so a slow start can be attributed to argument
+            // parsing, window creation, hook installation, the autostart
+            // query, the first pump or warmup instead of guessed at.
+            var startupWatch = Stopwatch.StartNew();
             bool selfTest = false, hookHealthTest = false, iconLatencyTest = false, logRequested = false;
             if (args.Length > 0 && args[0] == "--apply-update")
             {
@@ -7817,7 +7832,8 @@ namespace AppHopper
             _healthLogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "AppHopper", "apphopper-health.log");
             HealthLog("AppHopper v" + AppVersion + " starting enabled=" + _enabled + " hook-recovery=1"
-                + " priority=" + Process.GetCurrentProcess().PriorityClass);
+                + " priority=" + Process.GetCurrentProcess().PriorityClass
+                + " startupInitMs=" + startupWatch.ElapsedMilliseconds);
             if (logRequested)
             {
                 try
@@ -7859,6 +7875,7 @@ namespace AppHopper
             _mouseHookProc = MouseHookProc;
             InstallKeyboardHook("startup");
             InstallForegroundHook();
+            HealthLog("startup hooks installed at " + startupWatch.ElapsedMilliseconds + "ms");
             // A silently missing hook leaves the app looking alive but doing
             // nothing, and the failure is invisible from the outside - the
             // user just sees the OS switcher instead. Record it either way.
@@ -7920,6 +7937,7 @@ namespace AppHopper
             icon.Text = "AppHopper " + AppVersion + " - Alt+Tab across windows";
             icon.ContextMenu = menu;
             icon.Visible = true;
+            HealthLog("startup tray ready at " + startupWatch.ElapsedMilliseconds + "ms");
 
             // The tray icon uses a fixed brand palette (see MakeTrayIcon), so
             // there is nothing to recolor on accent/theme changes - unlike the
@@ -7985,9 +8003,22 @@ namespace AppHopper
                     warmupTimer.Dispose();
                     warmupTimer = null;
                 }
+                HealthLog("startup warmup begins at " + startupWatch.ElapsedMilliseconds + "ms");
                 WarmupOverlay();
+                HealthLog("startup warmup finished at " + startupWatch.ElapsedMilliseconds + "ms");
             };
             warmupTimer.Start();
+
+            // A 0-interval timer's first tick only fires once the message pump
+            // is running, which makes it the first-pump milestone.
+            var firstPumpTimer = new System.Windows.Forms.Timer { Interval = 1 };
+            firstPumpTimer.Tick += delegate
+            {
+                firstPumpTimer.Stop();
+                firstPumpTimer.Dispose();
+                HealthLog("startup message pump running at " + startupWatch.ElapsedMilliseconds + "ms");
+            };
+            firstPumpTimer.Start();
 
             Application.Run();
 
