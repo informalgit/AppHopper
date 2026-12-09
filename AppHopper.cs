@@ -1904,6 +1904,16 @@ namespace AppHopper
             if (_iconCache.Count < MaxIconCacheEntries) return;
             var inUse = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in _apps) if (entry.Exe != null) inUse.Add(entry.Exe);
+            // The previous paint's card snapshot also keeps icons alive: an
+            // entry whose exe is no longer in _apps can still be referenced
+            // by _chromeCards, and destroying its handle would leave the
+            // snapshot pointing at a dead HICON.
+            foreach (var card in _chromeCards)
+            {
+                if (card.Icon == null) continue;
+                foreach (var kv in _iconCache)
+                    if (object.ReferenceEquals(kv.Value, card.Icon)) { inUse.Add(kv.Key); break; }
+            }
             int attempts = _iconCacheOrder.Count;
             while (_iconCache.Count >= MaxIconCacheEntries && attempts-- > 0)
             {
@@ -2028,6 +2038,21 @@ namespace AppHopper
                                 _iconBitmapCache.Remove(replaced);
                                 if (stale != null) stale.Dispose();
                             }
+                            // The previous paint's card snapshot may still
+                            // reference the icon whose handle is about to be
+                            // destroyed. Clearing the snapshot makes the next
+                            // paint rebuild the card instead of reusing pixels
+                            // belonging to a destroyed handle.
+                            for (int cardIndex = 0; cardIndex < _chromeCards.Count; cardIndex++)
+                            {
+                                if (object.ReferenceEquals(_chromeCards[cardIndex].Icon, replaced))
+                                {
+                                    var card = _chromeCards[cardIndex];
+                                    card.Icon = null;
+                                    _chromeCards[cardIndex] = card;
+                                }
+                            }
+                            _chromePageValid = false;
                             try { if (replaced.Handle != IntPtr.Zero) NativeMethods.DestroyIcon(replaced.Handle); } catch { }
                         }
                         _iconCache[request.Exe] = completed;
