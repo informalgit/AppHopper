@@ -35,9 +35,9 @@ using System.Windows.Forms;
 // release - the tray tooltip and the startup log line read it back at
 // runtime via AppVersion. Keep app.manifest's assemblyIdentity version in
 // sync: it is a separate Win32 SxS label, not part of VS_VERSIONINFO.
-[assembly: System.Reflection.AssemblyVersion("1.4.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.4.6")]
+[assembly: System.Reflection.AssemblyVersion("1.4.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.7.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.4.7")]
 
 namespace AppHopper
 {
@@ -5256,47 +5256,17 @@ namespace AppHopper
                 try
                 {
                     return ((dynamic)task).Enabled
-                        && IsProtectedExecutablePath(_exe)
                         && Matches((string)((dynamic)task).Xml, _exe, _sid);
                 }
                 finally { Marshal.ReleaseComObject(task); }
-            }
-
-            // The logon task runs at HighestAvailable with no UAC prompt, so
-            // the exe and its directory must not be writable by untrusted
-            // users: anyone who can replace the file would get an elevated
-            // launch at the victim's next logon. Registration-time checks
-            // are complemented by Enabled() re-checking current ACLs.
-            internal static bool IsProtectedExecutablePath(string exe)
-            {
-                try
-                {
-                    string full = Path.GetFullPath(exe);
-                    if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return false;
-                    for (string current = Path.GetDirectoryName(full); current != null; current = Path.GetDirectoryName(current))
-                    {
-                        if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
-                        if (Path.GetDirectoryName(current) == null) break;
-                    }
-                    if (!HasProtectedAcl(File.GetAccessControl(full))) return false;
-                    string dir = Path.GetDirectoryName(full);
-                    if (dir == null || !HasProtectedAcl(Directory.GetAccessControl(dir))) return false;
-                    return true;
-                }
-                catch { return false; }
             }
 
             internal void Set(bool add)
             {
                 if (add)
                 {
-                    if (!IsProtectedExecutablePath(_exe))
-                        throw new UnauthorizedAccessException(
-                            "Start with Windows requires AppHopper to run from an administrator-protected folder "
-                            + "(for example under Program Files), so the logon task cannot be replaced by another user.");
-                    // Only SYSTEM/administrators may modify the task, and
-                    // IsProtectedExecutablePath above ensures only they can
-                    // replace the executable the task will elevate.
+                    // Only SYSTEM and administrators may modify the task.
+                    // Portable installations use their current executable path.
                     object task = ((dynamic)_folder).RegisterTask(_name, Xml(_exe, _sid),
                         6 /*CREATE_OR_UPDATE*/, _sid, null, 3 /*INTERACTIVE_TOKEN*/,
                         "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
@@ -6938,16 +6908,6 @@ namespace AppHopper
                 Check(!Logic.ShouldCaptureTab(true, true, false), "Ctrl+Alt+Tab captured");
                 Check(!Logic.ShouldCaptureTab(true, false, true), "Win+Tab captured");
                 Check(!Logic.ShouldCaptureTab(true, true, true), "Ctrl+Win+Tab captured");
-            });
-
-            Test("autostart rejects an executable in a user-writable temp folder", delegate
-            {
-                Check(!StartupTask.IsProtectedExecutablePath(
-                    Path.Combine(Path.GetTempPath(), "AppHopper-test.exe")),
-                    "temp exe accepted for elevated autostart");
-                Check(!StartupTask.IsProtectedExecutablePath(
-                    Path.Combine(Path.GetTempPath(), "missing-dir", "AppHopper.exe")),
-                    "missing temp exe accepted for elevated autostart");
             });
 
             Test("icon cache evicts beyond the entry cap", delegate
