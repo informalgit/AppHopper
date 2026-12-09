@@ -5462,6 +5462,23 @@ namespace AppHopper
                     return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
             }
 
+            internal static FileStream LockVerifiedExecutable(string path, string expectedHash)
+            {
+                var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                try
+                {
+                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException("The installed executable is redirected.");
+                    using (var hash = SHA256.Create())
+                        if (!string.Equals(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", ""),
+                            expectedHash, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("The installed executable changed before launch.");
+                    // Keep this handle open through launch: no writes, deletes or replacement.
+                    return stream;
+                }
+                catch { stream.Dispose(); throw; }
+            }
+
             internal static void Download(Release release, string path)
             {
                 using (var response = (HttpWebResponse)Request(release.Url).GetResponse())
@@ -5595,7 +5612,13 @@ namespace AppHopper
                         if (!handedOff && !helper.HasExited) { helper.Kill(); helper.WaitForExit(); }
                         helper.Dispose();
                     }
-                    if (!handedOff) Cleanup(stage, false);
+                    if (!handedOff)
+                    {
+                        // Cleanup must not replace the original preparation error.
+                        try { Cleanup(stage, false); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
                 }
             }
 
@@ -5689,6 +5712,7 @@ namespace AppHopper
                 string replacementStage = null;
                 Microsoft.Win32.SafeHandles.SafeFileHandle replacementDirectory = null;
                 Process parent = null, child = null;
+                FileStream launchLock = null;
                 List<Microsoft.Win32.SafeHandles.SafeFileHandle> directories = null;
                 bool replaced = false, prepared = false, validated = false;
                 int flags = 0;
@@ -5703,9 +5727,6 @@ namespace AppHopper
                     target = Path.GetFullPath(args[3]);
                     directories = LockTargetDirectories(target);
                     if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0) throw new IOException("The target is redirected.");
-                    if (!HasProtectedAcl(File.GetAccessControl(target))
-                        || !HasProtectedAcl(Directory.GetAccessControl(Path.GetDirectoryName(target))))
-                        throw new UnauthorizedAccessException("The update target is not in an administrator-protected location.");
                     parent = Process.GetProcessById(int.Parse(args[1]));
                     if (parent.StartTime.Ticks != long.Parse(args[2])
                         || !string.Equals(parent.MainModule.FileName, target, StringComparison.OrdinalIgnoreCase)
@@ -5747,6 +5768,7 @@ namespace AppHopper
                     {
                         File.Replace(candidate, target, backup);
                         replaced = true;
+                        launchLock = LockVerifiedExecutable(target, args[4]);
                         child = Start(target, "--update-started " + args[6] + LaunchArguments(flags));
                         if (!started.WaitOne(15000) || child.HasExited)
                             throw new IOException("The new version did not complete startup.");
@@ -5765,9 +5787,13 @@ namespace AppHopper
                         if (replaced)
                         {
                             if (child != null && !child.HasExited) { child.Kill(); child.WaitForExit(5000); }
+                            if (launchLock != null) { launchLock.Dispose(); launchLock = null; }
+                            using (var verifiedBackup = LockVerifiedExecutable(backup, HashFile(Application.ExecutablePath))) { }
                             File.Replace(backup, target, null);
                         }
-                        if (prepared && parent != null && parent.HasExited && target != null) Start(target, LaunchArguments(flags)).Dispose();
+                        if (prepared && parent != null && parent.HasExited && target != null)
+                            using (var verifiedOriginal = LockVerifiedExecutable(target, HashFile(Application.ExecutablePath)))
+                                Start(target, LaunchArguments(flags)).Dispose();
                     }
                     catch (Exception rollback)
                     {
@@ -5783,6 +5809,7 @@ namespace AppHopper
                 }
                 finally
                 {
+                    if (launchLock != null) launchLock.Dispose();
                     if (child != null) child.Dispose();
                     if (parent != null) parent.Dispose();
                     if (replacementStage != null)
@@ -6861,6 +6888,30 @@ namespace AppHopper
                 }
             });
 
+
+            Test("portable update locks verified bytes through launch", delegate
+            {
+                string path = Path.GetTempFileName();
+                try
+                {
+                    File.WriteAllText(path, "verified candidate");
+                    string digest = Updates.HashFile(path);
+                    using (var locked = Updates.LockVerifiedExecutable(path, digest))
+                    {
+                        bool writeBlocked = false, deleteBlocked = false;
+                        try { File.WriteAllText(path, "tampered"); } catch (IOException) { writeBlocked = true; }
+                        try { File.Delete(path); } catch (IOException) { deleteBlocked = true; }
+                        Check(writeBlocked && deleteBlocked, "verified candidate can be changed during launch");
+                    }
+                    File.WriteAllText(path, "tampered");
+                    bool rejected = false;
+                    try { using (Updates.LockVerifiedExecutable(path, digest)) { } }
+                    catch (InvalidDataException) { rejected = true; }
+                    Check(rejected, "tampered executable accepted");
+                    File.Delete(path); // A failed verification must release its handle.
+                }
+                finally { if (File.Exists(path)) File.Delete(path); }
+            });
 
             Test("update staging ACL permits only trusted mutation", delegate
             {
