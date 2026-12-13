@@ -1,0 +1,322 @@
+#pragma once
+
+#include "window_table.hpp"
+
+namespace apphopper {
+
+struct ForegroundWindow {
+    HWND hwnd = nullptr;
+    DWORD thread = 0;
+    DWORD pid = 0;
+    std::wstring appId;
+    uint32_t tick = 0;
+    bool fromPoll = false;
+};
+
+inline constexpr size_t kMruLimit = 24;
+inline constexpr uint32_t kShortRoundTripMs = 400;
+inline constexpr uint32_t kRecentlyForegroundMs = 15000;
+inline constexpr uint32_t kForegroundWatermarkWindowMs = 1000;
+
+inline std::vector<ForegroundWindow> g_mru;
+inline ForegroundWindow g_observedForeground;
+inline uint32_t g_ignoreForegroundThrough = 0;
+inline bool g_hasForegroundWatermark = false;
+inline HWINEVENTHOOK g_foregroundHook = nullptr;
+inline HWND g_lastReconciledRawForeground = nullptr;
+inline HWND g_lastReconciledRepForeground = nullptr;
+
+// Shared session flags declared here and owned by app state
+inline bool g_session = false;
+inline bool g_committing = false;
+inline bool g_exitRequested = false;
+
+inline bool IsOwnWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return pid != 0 && pid == GetCurrentProcessId();
+}
+
+inline ForegroundWindow CaptureForeground(HWND hwnd, uint32_t tick) {
+    ForegroundWindow fw;
+    if (!hwnd) return fw;
+    DWORD pid = 0;
+    DWORD thread = GetWindowThreadProcessId(hwnd, &pid);
+    if (thread == 0) return fw;
+    std::wstring appId = UwpAppId(hwnd);
+    if (appId.empty() && ClassNameOf(hwnd) == kClassCoreWindow) appId = AppIdOfProcess(pid);
+    fw.hwnd = hwnd;
+    fw.thread = thread;
+    fw.pid = pid;
+    fw.appId = std::move(appId);
+    fw.tick = tick;
+    return fw;
+}
+
+inline bool SameForegroundWindow(const ForegroundWindow& a, const ForegroundWindow& b) {
+    return a.hwnd != nullptr && a.hwnd == b.hwnd && a.thread == b.thread && a.pid == b.pid;
+}
+
+inline bool IsOriginalWindow(const ForegroundWindow& entry) {
+    if (!entry.hwnd || !IsWindow(entry.hwnd)) return false;
+    DWORD pid = 0;
+    DWORD thread = GetWindowThreadProcessId(entry.hwnd, &pid);
+    return thread == entry.thread && pid == entry.pid;
+}
+
+inline void PushMru(const ForegroundWindow& entry, uint32_t now) {
+    if (!entry.hwnd) return;
+    auto dup = std::find_if(g_mru.begin(), g_mru.end(), [&](const ForegroundWindow& x) {
+        return SameForegroundWindow(x, entry);
+    });
+    if (dup != g_mru.end()) {
+        g_mru.erase(dup);
+    } else if (!entry.appId.empty()) {
+        for (auto it = g_mru.begin(); it != g_mru.end();) {
+            if (!IsOriginalWindow(*it) && EqualsOrdinalIgnoreCase(it->appId, entry.appId)) {
+                it = g_mru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    ForegroundWindow copy = entry;
+    copy.tick = now;
+    copy.fromPoll = false;
+    g_mru.insert(g_mru.begin(), std::move(copy));
+    if (g_mru.size() > kMruLimit) g_mru.resize(kMruLimit);
+}
+
+inline void ObserveForeground(const ForegroundWindow& current) {
+    if (!current.hwnd) return;
+    if (SameForegroundWindow(current, g_observedForeground)) {
+        g_observedForeground.tick = current.tick;
+        if (!current.fromPoll) g_observedForeground.fromPoll = false;
+        return;
+    }
+    if (g_observedForeground.hwnd) {
+        if (static_cast<uint32_t>(current.tick - g_observedForeground.tick) >= kShortRoundTripMs ||
+            AltTabIneligibilityReason(g_observedForeground.hwnd) == nullptr) {
+            PushMru(g_observedForeground, current.tick);
+        }
+    }
+    g_observedForeground = current;
+}
+
+inline bool SyncForegroundMru(HWND foreground) {
+    uint32_t tick = CurrentTick();
+    if (foreground && AltTabIneligibilityReason(foreground) != nullptr) {
+        if (g_observedForeground.hwnd && AltTabIneligibilityReason(g_observedForeground.hwnd) == nullptr) {
+            PushMru(g_observedForeground, tick);
+        }
+        return true;
+    }
+    ForegroundWindow current = CaptureForeground(foreground, tick);
+    bool wasObserved = current.hwnd != nullptr && SameForegroundWindow(current, g_observedForeground) && !g_observedForeground.fromPoll;
+    if (current.hwnd) {
+        if (SameForegroundWindow(current, g_observedForeground)) {
+            PushMru(current, tick);
+            g_observedForeground.tick = tick;
+            g_observedForeground.fromPoll = false;
+        } else {
+            if (g_observedForeground.hwnd) PushMru(g_observedForeground, tick);
+            PushMru(current, tick);
+            g_observedForeground = current;
+            g_observedForeground.fromPoll = true;
+        }
+    }
+    return wasObserved;
+}
+
+inline void RememberActivation(HWND source, HWND target) {
+    uint32_t tick = CurrentTick();
+    HWND targetNorm = NormalizeForeground(target);
+    if (!targetNorm) targetNorm = RepresentativeOf(target);
+    ForegroundWindow entered = CaptureForeground(targetNorm, tick);
+    if (!entered.hwnd) return;
+
+    HWND sourceNorm = NormalizeForeground(source);
+    if (!sourceNorm) sourceNorm = RepresentativeOf(source);
+    ForegroundWindow left = CaptureForeground(sourceNorm, tick);
+    if (!left.hwnd && !g_mru.empty() && g_mru[0].hwnd == source) left = g_mru[0];
+    if (left.hwnd && AltTabIneligibilityReason(left.hwnd) == nullptr) PushMru(left, tick);
+    PushMru(entered, tick);
+    g_observedForeground = std::move(entered);
+    g_lastReconciledRawForeground = nullptr;
+    g_lastReconciledRepForeground = nullptr;
+}
+
+inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now, bool ignoreOwn) {
+    if (!hwnd || g_committing) return;
+    if (g_hasForegroundWatermark) {
+        if (static_cast<uint32_t>(now - g_ignoreForegroundThrough) >= kForegroundWatermarkWindowMs) {
+            g_hasForegroundWatermark = false;
+        } else if (static_cast<int32_t>(eventTime - g_ignoreForegroundThrough) <= 0) {
+            return;
+        } else {
+            g_hasForegroundWatermark = false;
+        }
+    }
+    if (ignoreOwn && IsOwnWindow(hwnd)) return;
+    HWND rep = NormalizeForeground(hwnd);
+    if (!rep) return;
+    if (AltTabIneligibilityReason(rep) != nullptr) return;
+    g_lastReconciledRawForeground = nullptr;
+    g_lastReconciledRepForeground = nullptr;
+    ObserveForeground(CaptureForeground(rep, eventTime));
+}
+
+inline void CALLBACK OnForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD eventTime) {
+    if (idObject != 0 || idChild != 0) return;
+    HandleForegroundEvent(hwnd, eventTime, CurrentTick(), true);
+}
+
+inline void ReconcileForeground(bool force = false) {
+    if (g_exitRequested || g_session || g_committing) return;
+    HWND raw = GetForegroundWindow();
+    if (!raw || IsOwnWindow(raw)) return;
+    if (!force && raw == g_lastReconciledRawForeground && g_lastReconciledRepForeground != nullptr &&
+        g_observedForeground.hwnd == g_lastReconciledRepForeground && !g_observedForeground.fromPoll) {
+        return;
+    }
+    HWND rep = NormalizeForeground(raw);
+    if (!rep) return;
+    if (AltTabIneligibilityReason(rep) != nullptr) return;
+    g_lastReconciledRawForeground = raw;
+    g_lastReconciledRepForeground = rep;
+    ForegroundWindow current = CaptureForeground(rep, CurrentTick());
+    if (!current.hwnd) return;
+    if (SameForegroundWindow(current, g_observedForeground)) {
+        g_observedForeground.fromPoll = false;
+        return;
+    }
+    ObserveForeground(current);
+}
+
+inline void InstallForegroundHook() {
+    g_ignoreForegroundThrough = CurrentTick();
+    g_hasForegroundWatermark = true;
+    g_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                       OnForegroundEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    DWORD err = g_foregroundHook ? 0 : GetLastError();
+    g_log.HealthLog(std::string("foreground hook installed=") + (g_foregroundHook ? "True" : "False") +
+                    " error=" + std::to_string(err));
+    HWND fg = GetForegroundWindow();
+    if (fg && !IsOwnWindow(fg)) SyncForegroundMru(NormalizeForeground(fg));
+}
+
+inline void UninstallForegroundHook() {
+    if (g_foregroundHook) {
+        UnhookWinEvent(g_foregroundHook);
+        g_foregroundHook = nullptr;
+    }
+}
+
+inline void FinishForegroundHandoff(bool armWatermark = true) {
+    if (armWatermark) {
+        g_ignoreForegroundThrough = CurrentTick();
+        g_hasForegroundWatermark = true;
+    }
+    g_committing = false;
+    if (!armWatermark) ReconcileForeground(true);
+}
+
+inline bool WasRecentlyForeground(HWND hwnd) {
+    uint32_t now = CurrentTick();
+    if (g_observedForeground.hwnd == hwnd && IsOriginalWindow(g_observedForeground)) return true;
+    std::wstring appId;
+    bool checkedAppId = false;
+    if (!g_observedForeground.appId.empty() && !IsOriginalWindow(g_observedForeground) &&
+        static_cast<uint32_t>(now - g_observedForeground.tick) < kRecentlyForegroundMs) {
+        appId = UwpAppId(hwnd);
+        checkedAppId = true;
+        if (EqualsOrdinalIgnoreCase(g_observedForeground.appId, appId)) return true;
+    }
+    for (const auto& entry : g_mru) {
+        if (static_cast<uint32_t>(now - entry.tick) >= kRecentlyForegroundMs) break;
+        if (entry.hwnd == hwnd && IsOriginalWindow(entry)) return true;
+        if (entry.appId.empty() || IsOriginalWindow(entry)) continue;
+        if (!checkedAppId) { appId = UwpAppId(hwnd); checkedAppId = true; }
+        if (EqualsOrdinalIgnoreCase(entry.appId, appId)) return true;
+    }
+    return false;
+}
+
+inline void RankForegroundHistory(std::vector<AppEntry>& order) {
+    if (g_mru.empty() || order.empty()) return;
+    std::unordered_map<HWND, std::wstring> appIds;
+    for (size_t i = 0; i < g_mru.size(); i++) {
+        const auto& previous = g_mru[i];
+        if (IsOriginalWindow(previous)) {
+            AppEntry* exact = nullptr;
+            for (auto& e : order) if (e.reprHwnd == previous.hwnd) { exact = &e; break; }
+            if (!exact) {
+                HWND norm = NormalizeForeground(previous.hwnd);
+                if (norm && norm != previous.hwnd) {
+                    for (auto& e : order) if (e.reprHwnd == norm) { exact = &e; break; }
+                }
+            }
+            if (exact && exact->mru < 0) exact->mru = static_cast<int>(i);
+            continue;
+        }
+        if (previous.appId.empty()) continue;
+        AppEntry* replacement = nullptr;
+        for (auto& e : order) {
+            auto it = appIds.find(e.reprHwnd);
+            std::wstring candidateId;
+            if (it == appIds.end()) {
+                candidateId = UwpAppId(e.reprHwnd);
+                appIds[e.reprHwnd] = candidateId;
+            } else {
+                candidateId = it->second;
+            }
+            if (!EqualsOrdinalIgnoreCase(previous.appId, candidateId)) continue;
+            if (replacement != nullptr) { replacement = nullptr; break; }
+            replacement = &e;
+        }
+        if (replacement && replacement->mru < 0) replacement->mru = static_cast<int>(i);
+    }
+}
+
+inline bool SortSessionEntries(HWND foreground, std::vector<AppEntry>& entries, bool foregroundWasObserved) {
+    HWND pin = nullptr;
+    for (const auto& e : entries) {
+        if (e.reprHwnd == foreground) { pin = foreground; break; }
+    }
+    AppEntry* current = nullptr;
+    if (pin) {
+        for (auto& e : entries) if (e.reprHwnd == pin) { current = &e; break; }
+    }
+
+    HWND prevHwnd = nullptr;
+    if (!foregroundWasObserved && current && !current->topmost) {
+        int bestRank = INT_MAX;
+        for (const auto& e : entries) {
+            if (e.reprHwnd == current->reprHwnd || e.topmost || e.rank <= current->rank) continue;
+            if (!prevHwnd || e.rank < bestRank) {
+                prevHwnd = e.reprHwnd;
+                bestRank = e.rank;
+            }
+        }
+    }
+
+    std::sort(entries.begin(), entries.end(), [&](const AppEntry& a, const AppEntry& b) {
+        int ka = logic::AppSortKey(a, pin);
+        int kb = logic::AppSortKey(b, pin);
+        if (ka != kb) return ka < kb;
+        return a.rank < b.rank;
+    });
+
+    if (prevHwnd) {
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const AppEntry& e) { return e.reprHwnd == prevHwnd; });
+        if (it != entries.end() && entries.size() > 1) {
+            AppEntry tmp = std::move(*it);
+            entries.erase(it);
+            entries.insert(entries.begin() + 1, std::move(tmp));
+        }
+    }
+    return pin != nullptr;
+}
+
+} // namespace apphopper

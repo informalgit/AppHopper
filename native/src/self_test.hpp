@@ -1,0 +1,431 @@
+#pragma once
+
+#include "app.hpp"
+#include <psapi.h>
+
+namespace apphopper {
+
+inline int g_testFailures = 0;
+
+template <typename Fn>
+inline void RunTest(const char* name, Fn&& fn) {
+    try {
+        fn();
+        std::printf("PASS %s\n", name);
+    } catch (const std::exception& ex) {
+        g_testFailures++;
+        std::printf("FAIL %s: %s\n", name, ex.what());
+    }
+}
+
+inline void Check(bool cond, const char* msg) {
+    if (!cond) throw std::runtime_error(msg);
+}
+
+inline HWND CreateTestWindow(int x, int y, int w, int h, HWND owner = nullptr, bool show = true, bool activate = false) {
+    static const wchar_t* kTestClass = L"AppHopperTestWin";
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kTestClass;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    HWND hw = CreateWindowExW(0, kTestClass, L"TestWin", WS_OVERLAPPEDWINDOW,
+                              x, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (hw && show) ShowWindow(hw, activate ? SW_SHOW : SW_SHOWNOACTIVATE);
+    return hw;
+}
+
+template <typename Fn>
+inline void ReportBench(const char* name, int n, Fn&& fn, const std::string& extra = {}) {
+    std::vector<int64_t> samples(static_cast<size_t>(n));
+    for (int i = 0; i < n; i++) {
+        int64_t t0 = QpcNow();
+        fn(i);
+        samples[static_cast<size_t>(i)] = QpcNow() - t0;
+    }
+    std::sort(samples.begin(), samples.end());
+    int64_t p50 = QpcToUs(samples[static_cast<size_t>(n / 2)]);
+    int64_t p95 = QpcToUs(samples[static_cast<size_t>(std::min(n - 1, static_cast<int>(n * 0.95)))]);
+    int64_t p99 = QpcToUs(samples[static_cast<size_t>(std::min(n - 1, static_cast<int>(n * 0.99)))]);
+    std::printf("%s x%d p50=%lldus p95=%lldus p99=%lldus%s%s\n",
+                name, n, static_cast<long long>(p50), static_cast<long long>(p95), static_cast<long long>(p99),
+                extra.empty() ? "" : " ", extra.c_str());
+}
+
+inline int RunSelfTests() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    g_testFailures = 0;
+    InitVirtualDesktopManager();
+
+    RunTest("update versions compare numerically and reject prerelease tags", [] {
+        updates::Version v10{}, v9{}, v13a{}, v13b{}, bad{};
+        Check(updates::ParseVersion("v1.10", v10) && updates::ParseVersion("1.9.9", v9) && v10 > v9, "version comparison failed");
+        Check(updates::ParseVersion("v1.3", v13a) && updates::ParseVersion("1.3.0.0", v13b) && v13a == v13b, "equivalent versions differed");
+        Check(!updates::ParseVersion("v1.3-rc1", bad), "prerelease version accepted");
+    });
+
+    RunTest("update metadata rejects untrusted assets and missing integrity", [] {
+        std::string url = "https://github.com/informalgit/AppHopper/releases/download/v2.0/AppHopper.exe";
+        std::string hash(64, 'a');
+        std::string good = "{\"draft\":false,\"prerelease\":false,\"tag_name\":\"v2.0\",\"assets\":["
+                           "{\"name\":\"AppHopper.exe\",\"size\":71680,\"digest\":\"sha256:" + hash +
+                           "\",\"browser_download_url\":\"" + url + "\"}]}";
+        updates::Release rel{};
+        Check(updates::ParseRelease(good, rel) && rel.size == 71680, "valid release rejected");
+        std::string badUrl = good;
+        badUrl.replace(badUrl.find(url), url.size(), "https://example.com/AppHopper.exe");
+        Check(!updates::ParseRelease(badUrl, rel), "untrusted url accepted");
+        std::string badDraft = good;
+        badDraft.replace(badDraft.find("\"draft\":false"), 13, "\"draft\":true");
+        Check(!updates::ParseRelease(badDraft, rel), "draft accepted");
+    });
+
+    RunTest("layout, cropping, paging, and ordering", [] {
+        logic::OverlayLayout L{};
+        RECT work{0, 0, 1920, 1080};
+        logic::ComputeLayout(work, 8, 1.0, L);
+        Check(L.cols == 6 && L.rows == 2 && L.pageSize == 8, "8-card layout mismatch");
+        Check(logic::PageStartFor(7, 8, L.pageSize) == 0, "pageStart mismatch");
+        Check(logic::InitialIndex(5, false, true) == 1, "InitialIndex forward pinned mismatch");
+        Check(logic::InitialIndex(5, true, true) == 4, "InitialIndex reverse mismatch");
+        Check(logic::InitialIndex(1, false, true) == 0, "InitialIndex single entry mismatch");
+        Check(logic::ShouldCaptureTab(true, false, false), "plain Alt+Tab not captured");
+        Check(!logic::ShouldCaptureTab(true, true, false), "Ctrl+Alt+Tab captured");
+        Check(!logic::ShouldCaptureTab(true, false, true), "Win+Tab captured");
+    });
+
+    RunTest("MRU history, unobserved Z-order fallback, ineligible filtering, and shell desktop", [] {
+        auto savedMru = g_mru;
+        auto savedObs = g_observedForeground;
+        bool savedWm = g_hasForegroundWatermark;
+        HWND a = CreateTestWindow(40, 40, 200, 100, nullptr, true);
+        HWND b = CreateTestWindow(60, 60, 200, 100, nullptr, true);
+        HWND hidden = CreateTestWindow(80, 80, 200, 100, nullptr, false);
+        PumpMessagesOnce();
+        try {
+            Check(AltTabIneligibilityReason(hidden) != nullptr, "hidden window unexpectedly eligible");
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_hasForegroundWatermark = false;
+
+            HandleForegroundEvent(a, 100, 100, false);
+            HandleForegroundEvent(hidden, 200, 200, false);
+            HandleForegroundEvent(hidden, 900, 900, false);
+            Check(g_observedForeground.hwnd == RepresentativeOf(a), "ineligible event overwrote observed fg");
+            HandleForegroundEvent(b, 1000, 1000, false);
+            Check(g_observedForeground.hwnd == RepresentativeOf(b) && !g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(a),
+                  "previous eligible window not pushed to MRU");
+            SyncForegroundMru(hidden);
+            Check(g_observedForeground.hwnd == RepresentativeOf(b), "SyncForegroundMru polluted by ineligible window");
+
+            AppEntry pinned{reinterpret_cast<HWND>(1), L"", L"", nullptr, nullptr, 10, 0};
+            AppEntry above{reinterpret_cast<HWND>(2), L"", L"", nullptr, nullptr, 4, -1};
+            AppEntry realPrev{reinterpret_cast<HWND>(3), L"", L"", nullptr, nullptr, 12, 3};
+            AppEntry stale{reinterpret_cast<HWND>(4), L"", L"", nullptr, nullptr, 20, 1};
+            std::vector<AppEntry> entries{above, pinned, realPrev, stale};
+            bool hasPin = SortSessionEntries(pinned.reprHwnd, entries, false);
+            Check(entries[static_cast<size_t>(logic::InitialIndex(4, false, hasPin))].reprHwnd == realPrev.reprHwnd,
+                  "unobserved Z-order fallback picked window above current");
+            Check(IsShellDesktopOrTaskbar(GetDesktopWindow()), "desktop window not recognized");
+            Check(!IsShellDesktopOrTaskbar(a), "normal window misclassified as shell");
+        } catch (...) {
+            DestroyWindow(hidden); DestroyWindow(b); DestroyWindow(a);
+            g_mru = savedMru; g_observedForeground = savedObs; g_hasForegroundWatermark = savedWm;
+            throw;
+        }
+        DestroyWindow(hidden); DestroyWindow(b); DestroyWindow(a);
+        g_mru = savedMru; g_observedForeground = savedObs; g_hasForegroundWatermark = savedWm;
+    });
+
+    RunTest("popup delay clamps bounds and deferred reveal skips overlay on quick tap", [] {
+        Check(ClampPopupDelayMs(-5) == 0 && ClampPopupDelayMs(80) == 80 && ClampPopupDelayMs(5000) == kMaxPopupDelayMs,
+              "popup delay clamp failed");
+        g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr));
+        g_app.apps.clear();
+        g_app.apps.push_back(AppEntry{reinterpret_cast<HWND>(1), L"a.exe", L"First", g_icons.fallbackIcon, nullptr, 0, -1, false, "a|1"});
+        g_app.apps.push_back(AppEntry{reinterpret_cast<HWND>(2), L"b.exe", L"Second", g_icons.fallbackIcon, nullptr, 1, -1, false, "b|2"});
+        logic::ComputeLayout(RECT{0, 0, 1920, 1080}, 2, 1.0, g_app.layout);
+        g_app.index = 1; g_app.pageStart = 0; g_session = true; g_app.overlayRevealed = false;
+        EndSession();
+        Check(!IsWindowVisible(g_renderer.panelHwnd) && !IsWindowVisible(g_renderer.chromeHwnd),
+              "quick-tap EndSession left overlay visible");
+
+        g_app.apps.push_back(AppEntry{reinterpret_cast<HWND>(1), L"a.exe", L"First", g_icons.fallbackIcon, nullptr, 0, -1, false, "a|1"});
+        g_app.apps.push_back(AppEntry{reinterpret_cast<HWND>(2), L"b.exe", L"Second", g_icons.fallbackIcon, nullptr, 1, -1, false, "b|2"});
+        g_app.index = 1; g_app.pageStart = 0; g_session = true; g_app.overlayRevealed = false;
+        MoveIndex(1);
+        Check(g_app.overlayRevealed && IsWindowVisible(g_renderer.panelHwnd) && IsWindowVisible(g_renderer.chromeHwnd),
+              "MoveIndex before reveal did not show overlay");
+        EndSession();
+        g_renderer.DestroyOverlayWindows();
+    });
+
+    RunTest("pid exe cache hits and invalidates when process creation time changes", [] {
+        DWORD pid = GetCurrentProcessId();
+        g_pidExeCache.erase(pid);
+        std::wstring realExe = ExePathOfPidCached(pid, false);
+        Check(!realExe.empty() && g_pidExeCache.count(pid) == 1, "pid exe cache did not populate");
+        g_pidExeCache[pid] = PidExeCacheEntry{1, L"C:\\stale\\fake.exe", 0};
+        std::wstring refreshed = ExePathOfPidCached(pid, false);
+        Check(EqualsOrdinalIgnoreCase(refreshed, realExe), "pid exe cache did not invalidate on creation time mismatch");
+    });
+
+    RunTest("DirectComposition retained visual tree reuses 10/11 card surfaces with zero rebuilds", [] {
+        Check(g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr)), "CreateOverlayWindows failed");
+        std::vector<AppEntry> list10, list11;
+        HICON ico = LoadIconW(nullptr, IDI_APPLICATION);
+        for (int i = 0; i < 11; i++) {
+            AppEntry e{reinterpret_cast<HWND>(static_cast<uintptr_t>(i + 1)), L"app.exe",
+                       L"App " + std::to_wstring(i), ico, nullptr, i, -1, false, "app|" + std::to_string(i)};
+            if (i < 10) list10.push_back(e);
+            list11.push_back(e);
+        }
+        RECT work{0, 0, 1920, 1080};
+        logic::OverlayLayout L10{}, L11{};
+        logic::ComputeLayout(work, 10, 1.0, L10);
+        logic::ComputeLayout(work, 11, 1.0, L11);
+        Check(g_renderer.RenderFullVisualTree(list10, L10, 0, 1, false, ArgbColor{255, 0, 120, 215}), "render 10 failed");
+        Check(g_renderer.RenderFullVisualTree(list11, L11, 0, 1, false, ArgbColor{255, 0, 120, 215}), "render 11 failed");
+
+        g_renderer.surfaceBuilds = 0;
+        for (int r = 0; r < 6; r++) {
+            if (r % 2 == 0) g_renderer.RenderFullVisualTree(list10, L10, 0, 1, false, ArgbColor{255, 0, 120, 215});
+            else g_renderer.RenderFullVisualTree(list11, L11, 0, 1, false, ArgbColor{255, 0, 120, 215});
+        }
+        Check(g_renderer.surfaceBuilds == 0, "alternating 10/11 rebuilt card surfaces");
+
+        HWND fgBefore = GetForegroundWindow();
+        g_renderer.PreparePanel(L10, false, true);
+        g_renderer.RevealOverlay(L10);
+        PumpMessagesOnce();
+        Check(IsWindowVisible(g_renderer.panelHwnd) && IsWindowVisible(g_renderer.chromeHwnd), "reveal failed");
+        Check(GetForegroundWindow() == fgBefore, "reveal stole foreground");
+        g_renderer.MoveFocusRing(L10, 0, 10, 3);
+        g_renderer.HideOverlay(g_app.msgHwnd, nullptr, false);
+        Check(!IsWindowVisible(g_renderer.panelHwnd) && !IsWindowVisible(g_renderer.chromeHwnd), "hide failed");
+        g_renderer.DestroyOverlayWindows();
+    });
+
+    RunTest("async thumbnail unregister queue drains cleanly", [] {
+        g_renderer.pendingUnregisterThumbs.push_back(nullptr);
+        g_renderer.pendingUnregisterThumbs.push_back(reinterpret_cast<HTHUMBNAIL>(0x1234));
+        g_renderer.DrainPendingUnregisterThumbs();
+        Check(g_renderer.pendingUnregisterThumbs.empty(), "pending thumbnail queue did not drain");
+    });
+
+    RunTest("hook health timer interval backs off when idle and resets on pending work", [] {
+        Check(DesiredHookHealthIntervalMs(true, 60000) == 250, "pending work did not select 250ms");
+        Check(DesiredHookHealthIntervalMs(false, 500) == 2000, "active window did not select 2000ms");
+        Check(DesiredHookHealthIntervalMs(false, 15000) == 15000, "medium idle did not select 15000ms");
+        Check(DesiredHookHealthIntervalMs(false, 45000) == 30000, "deep idle did not select 30000ms");
+    });
+
+    RunTest("autostart task XML round-trips and validates executable and SID", [] {
+        std::wstring sid = L"S-1-5-21-1000-2000-3000-1001";
+        std::wstring exe = L"C:\\Portable\\AppHopper\\AppHopper.exe";
+        std::wstring xml = BuildStartupTaskXml(exe, sid);
+        Check(StartupTaskXmlMatches(xml, exe, sid), "generated startup XML did not match");
+        Check(!StartupTaskXmlMatches(xml, L"C:\\Other\\AppHopper.exe", sid), "wrong exe matched");
+    });
+
+    RunTest("zero GDI/USER/handle leak across 30 overlay open-move-hide cycles", [] {
+        g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr));
+        std::vector<AppEntry> list10;
+        HICON ico = LoadIconW(nullptr, IDI_APPLICATION);
+        for (int i = 0; i < 10; i++) {
+            list10.push_back(AppEntry{reinterpret_cast<HWND>(static_cast<uintptr_t>(i + 1)), L"app.exe",
+                                      L"LeakTest " + std::to_wstring(i), ico, nullptr, i, -1, false, "l|" + std::to_string(i)});
+        }
+        logic::OverlayLayout L{};
+        logic::ComputeLayout(RECT{0, 0, 1920, 1080}, 10, 1.0, L);
+        // Warmup 2 cycles
+        for (int w = 0; w < 2; w++) {
+            g_renderer.PreparePanel(L, false, true);
+            g_renderer.RenderFullVisualTree(list10, L, 0, 1, false, ArgbColor{255, 0, 120, 215});
+            g_renderer.RevealOverlay(L);
+            g_renderer.MoveFocusRing(L, 0, 10, 2);
+            g_renderer.HideOverlay(g_app.msgHwnd, nullptr, false);
+        }
+        DWORD gdi0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        DWORD usr0 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        DWORD hnd0 = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &hnd0);
+        for (int c = 0; c < 30; c++) {
+            g_renderer.PreparePanel(L, false, true);
+            g_renderer.RenderFullVisualTree(list10, L, 0, 1, false, ArgbColor{255, 0, 120, 215});
+            g_renderer.RevealOverlay(L);
+            g_renderer.MoveFocusRing(L, 0, 10, c % 10);
+            g_renderer.HideOverlay(g_app.msgHwnd, nullptr, false);
+        }
+        DWORD gdi1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        DWORD usr1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        DWORD hnd1 = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &hnd1);
+        g_renderer.DestroyOverlayWindows();
+        Check(gdi1 <= gdi0 + 2 && usr1 <= usr0 + 2 && hnd1 <= hnd0 + 4, "resource leak detected across 30 cycles");
+    });
+
+    // ================= 4 Micro-Benchmarks =================
+    InstallWindowEventHooks();
+    for (int w = 0; w < 5; w++) EnumerateEntries(nullptr, {});
+    ReportBench("bench_enum", 50, [&](int) { EnumerateEntries(nullptr, {}); },
+                "table=" + std::to_string(g_windowTable.size()) + " pidCache=" + std::to_string(g_pidExeCache.size()));
+    UninstallWindowEventHooks();
+
+    {
+        g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr));
+        std::vector<AppEntry> list10, list11;
+        HICON ico = LoadIconW(nullptr, IDI_APPLICATION);
+        for (int i = 0; i < 11; i++) {
+            AppEntry e{reinterpret_cast<HWND>(static_cast<uintptr_t>(i + 1)), L"bench.exe",
+                       L"Bench Window " + std::to_wstring(i), ico, nullptr, i, -1, false, "b|" + std::to_string(i)};
+            if (i < 10) list10.push_back(e);
+            list11.push_back(e);
+        }
+        RECT work{0, 0, 1920, 1080};
+        logic::OverlayLayout L10{}, L11{};
+        logic::ComputeLayout(work, 10, 1.0, L10);
+        logic::ComputeLayout(work, 11, 1.0, L11);
+        g_renderer.RenderFullVisualTree(list10, L10, 0, 1, false, ArgbColor{255, 0, 120, 215});
+        g_renderer.RenderFullVisualTree(list11, L11, 0, 1, false, ArgbColor{255, 0, 120, 215});
+
+        g_renderer.surfaceBuilds = 0;
+        ReportBench("bench_chrome_alternating", 40, [&](int i) {
+            if (i % 2 == 0) g_renderer.RenderFullVisualTree(list10, L10, 0, 1, false, ArgbColor{255, 0, 120, 215});
+            else g_renderer.RenderFullVisualTree(list11, L11, 0, 1, false, ArgbColor{255, 0, 120, 215});
+        }, "surfaceBuilds=" + std::to_string(g_renderer.surfaceBuilds));
+
+        ReportBench("bench_move_index", 60, [&](int i) {
+            g_renderer.MoveFocusRing(L11, 0, 11, i % 11);
+        });
+        g_renderer.DestroyOverlayWindows();
+    }
+
+    {
+        HWND fgOrig = GetForegroundWindow();
+        HWND f1 = CreateTestWindow(40, 40, 200, 100, nullptr, true, true);
+        HWND f2 = CreateTestWindow(80, 80, 200, 100, nullptr, true, true);
+        PumpMessagesOnce();
+        int okCount = 0;
+        ReportBench("bench_commit_handoff", 20, [&](int i) {
+            HWND target = (i % 2 == 0) ? f1 : f2;
+            if (ForceForeground(target)) okCount++;
+        }, "ok=" + std::to_string(okCount) + "/20");
+        DestroyWindow(f2);
+        DestroyWindow(f1);
+        if (fgOrig && IsWindow(fgOrig)) SetForegroundWindow(fgOrig);
+    }
+
+    std::printf("failures=%d\n", g_testFailures);
+    return g_testFailures == 0 ? 0 : 1;
+}
+
+inline int RunHookHealthTests() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    g_hooks.probeTag = static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId());
+    if (!InstallKeyboardHook("self-test")) {
+        std::printf("FAIL hook-health-test: InstallKeyboardHook failed\n");
+        return 1;
+    }
+    int64_t now = QpcToMs(QpcNow());
+    g_hooks.nextProbeAt = 0;
+    HookHealthTick(now);
+    int64_t deadline = QpcNow() + QpcFreq() * 2;
+    while (!g_hooks.probeSeen && QpcNow() < deadline) {
+        PumpMessagesOnce();
+        Sleep(10);
+    }
+    UnhookWindowsHookEx(g_hooks.kbHook);
+    g_hooks.kbHook = nullptr;
+    std::printf("%s hook-health-test probeSeen=%s\n",
+                g_hooks.probeSeen ? "PASS" : "FAIL", g_hooks.probeSeen ? "true" : "false");
+    return g_hooks.probeSeen ? 0 : 1;
+}
+
+inline int RunStartupBench(int64_t entryQpc) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr));
+    g_icons.Init(g_app.msgHwnd);
+    InstallKeyboardHook("startup-bench");
+    InstallForegroundHook();
+    InstallWindowEventHooks();
+    int64_t readyQpc = QpcNow();
+    PROCESS_MEMORY_COUNTERS_EX pmc{sizeof(pmc)};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+    std::printf("startup_ms=%.2f working_set_mb=%.2f private_mb=%.2f\n",
+                QpcToUs(readyQpc - entryQpc) / 1000.0,
+                pmc.WorkingSetSize / 1000000.0,
+                pmc.PrivateUsage / 1000000.0);
+    UninstallWindowEventHooks();
+    UninstallForegroundHook();
+    if (g_hooks.kbHook) { UnhookWindowsHookEx(g_hooks.kbHook); g_hooks.kbHook = nullptr; }
+    g_icons.Shutdown();
+    g_renderer.DestroyOverlayWindows();
+    return 0;
+}
+
+inline int RunIdleBench(int seconds) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (seconds < 1) seconds = 1;
+    g_hooks.probeTag = static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId());
+    g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr));
+    g_icons.Init(g_app.msgHwnd);
+    InstallKeyboardHook("idle-bench");
+    InstallForegroundHook();
+    InstallWindowEventHooks();
+    SetTimer(g_app.msgHwnd, kTimerHookHealth, 2000, nullptr);
+    static constexpr UINT_PTR kTimerIdleStop = 99;
+    SetTimer(g_app.msgHwnd, kTimerIdleStop, static_cast<UINT>(seconds * 1000), nullptr);
+
+    auto procCpuMs = []() -> double {
+        FILETIME c{}, e{}, k{}, u{};
+        if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0.0;
+        uint64_t kt = (static_cast<uint64_t>(k.dwHighDateTime) << 32) | k.dwLowDateTime;
+        uint64_t ut = (static_cast<uint64_t>(u.dwHighDateTime) << 32) | u.dwLowDateTime;
+        return static_cast<double>(kt + ut) / 10000.0;
+    };
+
+    double cpu0 = procCpuMs();
+    DWORD gdi0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD usr0 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    DWORD hnd0 = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &hnd0);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_TIMER && msg.wParam == kTimerIdleStop) {
+            KillTimer(g_app.msgHwnd, kTimerIdleStop);
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    double cpu1 = procCpuMs();
+    DWORD gdi1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD usr1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    DWORD hnd1 = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &hnd1);
+    PROCESS_MEMORY_COUNTERS_EX pmc{sizeof(pmc)};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+
+    std::printf("idle_s=%d cpu_ms=%.2f ws_mb=%.2f priv_mb=%.2f gdi_delta=%ld user_delta=%ld handle_delta=%ld\n",
+                seconds, cpu1 - cpu0, pmc.WorkingSetSize / 1000000.0, pmc.PrivateUsage / 1000000.0,
+                static_cast<long>(gdi1) - static_cast<long>(gdi0),
+                static_cast<long>(usr1) - static_cast<long>(usr0),
+                static_cast<long>(hnd1) - static_cast<long>(hnd0));
+
+    KillTimer(g_app.msgHwnd, kTimerHookHealth);
+    UninstallWindowEventHooks();
+    UninstallForegroundHook();
+    if (g_hooks.kbHook) { UnhookWindowsHookEx(g_hooks.kbHook); g_hooks.kbHook = nullptr; }
+    g_icons.Shutdown();
+    g_renderer.DestroyOverlayWindows();
+    return 0;
+}
+
+} // namespace apphopper
