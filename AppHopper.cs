@@ -1382,17 +1382,20 @@ namespace AppHopper
                 {
                     InvalidateOverlayCache();
                     RequestHookRecovery("session change " + m.WParam.ToInt32());
+                    ReconcileForeground(true);
                 }
                 else if (m.Msg == 0x007E /*WM_DISPLAYCHANGE*/)
                 {
                     InvalidateOverlayCache();
                     RequestHookRecovery("display change");
+                    ReconcileForeground(true);
                 }
                 else if (m.Msg == 0x0218 /*WM_POWERBROADCAST*/
                     && (m.WParam.ToInt32() == 7 || m.WParam.ToInt32() == 18))
                 {
                     InvalidateOverlayCache();
                     RequestHookRecovery("resume");
+                    ReconcileForeground(true);
                 }
                 else if (m.Msg == 0x001A /*WM_SETTINGCHANGE*/
                     || m.Msg == 0x031A /*WM_DWMCOLORIZATIONCOLORCHANGED*/)
@@ -1476,6 +1479,7 @@ namespace AppHopper
             // QueryFullProcessImageName is the most expensive call in the
             // whole hot path (it runs for every top-level window on every
             // Alt+Tab). Cleared by EnumerateEntries.
+            if (!_exeMemoActive) return WindowExeCore(hwnd);
             string memo;
             if (_exeMemo.TryGetValue(hwnd, out memo)) return memo;
             string exe = WindowExeCore(hwnd);
@@ -1484,6 +1488,7 @@ namespace AppHopper
         }
 
         static Dictionary<IntPtr, string> _exeMemo = new Dictionary<IntPtr, string>();
+        static bool _exeMemoActive;
 
         static string WindowExeCore(IntPtr hwnd)
         {
@@ -2203,6 +2208,8 @@ namespace AppHopper
         static uint _ignoreForegroundThrough;
         static bool _hasForegroundWatermark;
         static IntPtr _foregroundHook;
+        static IntPtr _lastReconciledRawForeground;
+        static IntPtr _lastReconciledRepForeground;
         static NativeMethods.WinEventProc _foregroundCallback;
         const int MruLimit = 24;
         const uint ShortRoundTripMs = 400;
@@ -2262,7 +2269,9 @@ namespace AppHopper
             uint pid;
             uint thread = NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
             if (thread == 0) return new ForegroundWindow();
-            return new ForegroundWindow { Hwnd = hwnd, Thread = thread, Pid = pid, AppId = UwpAppId(hwnd), Tick = tick };
+            string appId = UwpAppId(hwnd);
+            if (appId == null && ClassNameOf(hwnd) == ClassCoreWindow) appId = AppIdOfProcess(pid);
+            return new ForegroundWindow { Hwnd = hwnd, Thread = thread, Pid = pid, AppId = appId, Tick = tick };
         }
 
         static bool SameForegroundWindow(ForegroundWindow first, ForegroundWindow second)
@@ -2306,6 +2315,12 @@ namespace AppHopper
         static bool SyncForegroundMru(IntPtr foreground)
         {
             uint tick = CurrentTick();
+            if (foreground != IntPtr.Zero && AltTabIneligibilityReason(foreground) != null)
+            {
+                if (_observedForeground.Hwnd != IntPtr.Zero && AltTabIneligibilityReason(_observedForeground.Hwnd) == null)
+                    PushMru(_observedForeground, tick);
+                return true;
+            }
             var current = CaptureForeground(foreground, tick);
             bool wasObserved = current.Hwnd != IntPtr.Zero
                 && SameForegroundWindow(current, _observedForeground) && !_observedForeground.FromPoll;
@@ -2326,9 +2341,12 @@ namespace AppHopper
             if (sourceNorm == IntPtr.Zero) sourceNorm = RepresentativeOf(source);
             var left = CaptureForeground(sourceNorm, tick);
             if (left.Hwnd == IntPtr.Zero && _mru.Count > 0 && _mru[0].Hwnd == source) left = _mru[0];
-            PushMru(left, tick);
+            if (left.Hwnd != IntPtr.Zero && AltTabIneligibilityReason(left.Hwnd) == null)
+                PushMru(left, tick);
             PushMru(entered, tick);
             _observedForeground = entered;
+            _lastReconciledRawForeground = IntPtr.Zero;
+            _lastReconciledRepForeground = IntPtr.Zero;
         }
 
         static void HandleForegroundEvent(IntPtr hwnd, uint eventTime, bool ignoreOwn)
@@ -2358,6 +2376,9 @@ namespace AppHopper
                 if (ignoreOwn && IsOwnWindow(hwnd)) return;
                 IntPtr representative = NormalizeForeground(hwnd);
                 if (representative == IntPtr.Zero) return;
+                if (AltTabIneligibilityReason(representative) != null) return;
+                _lastReconciledRawForeground = IntPtr.Zero;
+                _lastReconciledRepForeground = IntPtr.Zero;
                 ObserveForeground(CaptureForeground(representative, eventTime));
             }
             catch (Exception) { }  // never unwind the native callback
@@ -2367,6 +2388,31 @@ namespace AppHopper
         {
             if (objectId != 0 || childId != 0) return;
             HandleForegroundEvent(hwnd, eventTime, true);
+        }
+
+        static void ReconcileForeground(bool force = false)
+        {
+            if (_exitRequested || _session || _committing) return;
+            IntPtr raw = NativeMethods.GetForegroundWindow();
+            if (raw == IntPtr.Zero || IsOwnWindow(raw)) return;
+            if (!force && raw == _lastReconciledRawForeground
+                && _lastReconciledRepForeground != IntPtr.Zero
+                && _observedForeground.Hwnd == _lastReconciledRepForeground
+                && !_observedForeground.FromPoll)
+                return;
+            IntPtr representative = NormalizeForeground(raw);
+            if (representative == IntPtr.Zero) return;
+            if (AltTabIneligibilityReason(representative) != null) return;
+            _lastReconciledRawForeground = raw;
+            _lastReconciledRepForeground = representative;
+            var current = CaptureForeground(representative, CurrentTick());
+            if (current.Hwnd == IntPtr.Zero) return;
+            if (SameForegroundWindow(current, _observedForeground))
+            {
+                _observedForeground.FromPoll = false;
+                return;
+            }
+            ObserveForeground(current);
         }
 
         static void InstallForegroundHook()
@@ -2384,11 +2430,15 @@ namespace AppHopper
                 SyncForegroundMru(NormalizeForeground(foreground));
         }
 
-        static void FinishForegroundHandoff()
+        static void FinishForegroundHandoff(bool armWatermark = true)
         {
-            _ignoreForegroundThrough = CurrentTick();
-            _hasForegroundWatermark = true;
+            if (armWatermark)
+            {
+                _ignoreForegroundThrough = CurrentTick();
+                _hasForegroundWatermark = true;
+            }
             _committing = false;
+            if (!armWatermark) ReconcileForeground(true);
         }
 
         static bool WasRecentlyForeground(IntPtr hwnd)
@@ -2434,6 +2484,12 @@ namespace AppHopper
                 if (IsOriginalWindow(previous))
                 {
                     var exact = order.Find(entry => entry.ReprHwnd == previous.Hwnd);
+                    if (exact == null)
+                    {
+                        IntPtr normalized = NormalizeForeground(previous.Hwnd);
+                        if (normalized != IntPtr.Zero && normalized != previous.Hwnd)
+                            exact = order.Find(entry => entry.ReprHwnd == normalized);
+                    }
                     if (exact != null && exact.Mru < 0) exact.Mru = i;
                     continue;
                 }
@@ -2458,6 +2514,17 @@ namespace AppHopper
             }
         }
 
+        static bool IsShellDesktopOrTaskbar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            string cn = ClassNameOf(hwnd);
+            return cn == "Shell_TrayWnd" || cn == "Shell_SecondaryTrayWnd"
+                || cn == "Progman" || cn == "WorkerW" || cn == "#32769"
+                || cn == "NotifyIconOverflowWindow"
+                || cn == "TopLevelWindowForOverflowXamlIsland"
+                || cn == "TaskListThumbnailWnd";
+        }
+
         // One entry per eligible top-level window, in raw Z-order. The current
         // application contributes only its normalized foreground representative;
         // all its sibling windows (including owned WS_EX_APPWINDOW entries) are
@@ -2470,101 +2537,111 @@ namespace AppHopper
             // enumeration or a window that has since been recreated keeps the
             // previous mapping.
             _exeMemo.Clear();
-            // StartSession already resolved the foreground window's exe for
-            // the pin. Seeding it keeps the most expensive call in the hot
-            // path (OpenProcess + QueryFullProcessImageName) from running a
-            // second time on the same handle in the same gesture.
-            if (currentHwnd != IntPtr.Zero && currentExe != null) _exeMemo[currentHwnd] = currentExe;
-            var order = new List<AppEntry>();
-            var byKey = new Dictionary<string, AppEntry>(StringComparer.Ordinal);
-            // Memoized per enumeration. The owner-chain rule evaluates a
-            // window's root as well, so without this the common case (many
-            // visible popups under one root) re-runs the full predicate on the
-            // same root for every one of them - roughly doubling the user32,
-            // DWM and COM calls per Alt+Tab. Scoped to this call so a window
-            // that changes state between refreshes is re-evaluated.
-            var ignoreMemo = new Dictionary<IntPtr, string>();
-            int rank = 0;
-            NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr lp)
+            _exeMemoActive = true;
+            try
             {
-              try
-              {
-                // Any window we inspect can be hostile: the title/class reads
-                // marshal into another process, DWM can fail, and the virtual
-                // desktop manager is COM. An exception thrown from inside an
-                // EnumWindows callback escapes across the unmanaged frame and
-                // kills the process, so every failure is contained here and the
-                // window is simply skipped.
-                // Every top-level window consumes one Z-order slot, including
-                // filtered siblings. Incrementing only on the skip branches
-                // gives adjacent windows the same rank and makes their sort
-                // order unstable between gestures.
-                int myRank = rank++;
-                // Single predicate serves filter AND log: no double evaluation,
-                // no second copy to drift out of sync. Memoized because the
-                // owner-chain rule evaluates the root as well.
-                string why = EligibilityMemoized(hwnd, ignoreMemo);
-                if (why != null)
+                // StartSession already resolved the foreground window's exe for
+                // the pin. Seeding it keeps the most expensive call in the hot
+                // path (OpenProcess + QueryFullProcessImageName) from running a
+                // second time on the same handle in the same gesture.
+                if (currentHwnd != IntPtr.Zero && currentExe != null) _exeMemo[currentHwnd] = currentExe;
+                bool filterCurrentExe = currentHwnd != IntPtr.Zero && !IsShellDesktopOrTaskbar(currentHwnd);
+                var order = new List<AppEntry>();
+                var byKey = new Dictionary<string, AppEntry>(StringComparer.Ordinal);
+                // Memoized per enumeration. The owner-chain rule evaluates a
+                // window's root as well, so without this the common case (many
+                // visible popups under one root) re-runs the full predicate on the
+                // same root for every one of them - roughly doubling the user32,
+                // DWM and COM calls per Alt+Tab. Scoped to this call so a window
+                // that changes state between refreshes is re-evaluated.
+                var ignoreMemo = new Dictionary<IntPtr, string>();
+                int rank = 0;
+                NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr lp)
                 {
-                    // Verbose only: this fires for EVERY top-level window on the
-                    // machine (~900 here) on EVERY Alt+Tab, and each Log is a
-                    // Flush() to disk on the startup path - which pushed the
-                    // first paint past 300ms and exhausted the 8MB log cap
-                    // within minutes. Without --log-verbose these lines carry
-                    // no information anyway (titles are redacted).
-                    if (_logVerbose)
-                        Log("  skip 0x" + hwnd.ToInt64().ToString("X") + " [" + ClassNameOf(hwnd)
-                            + "] \"" + LogText(GetWindowTitle(hwnd)) + "\" - " + why);
-                    return true;
-                }
-                // The predicate already vetted that an exe resolves; re-resolve
-                // here to obtain the value itself.
-                string exe = WindowExe(hwnd);
-                // Do not manufacture an entry for an ineligible current window,
-                // and do not let a sibling take its place. Applying this before
-                // the owned-popup branch gives both kinds of entry one rule.
-                if (currentHwnd != IntPtr.Zero
-                    && string.Equals(exe, currentExe, StringComparison.OrdinalIgnoreCase)
-                    && hwnd != currentHwnd) return true;
-                int ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
-                // WS_EX_APPWINDOW alone does not change per-window grouping:
-                // Electron main windows commonly set it. The flag remains useful
-                // for diagnostics and for windows representing a hidden owner.
-                bool ownEntry = (ex & NativeMethods.WS_EX_APPWINDOW) != 0
-                    && NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero;
-                string key = exe + "|" + hwnd.ToInt64().ToString("X");
-                AppEntry e;
-                if (!byKey.TryGetValue(key, out e))
-                {
-                    e = new AppEntry
+                  try
+                  {
+                    // Any window we inspect can be hostile: the title/class reads
+                    // marshal into another process, DWM can fail, and the virtual
+                    // desktop manager is COM. An exception thrown from inside an
+                    // EnumWindows callback escapes across the unmanaged frame and
+                    // kills the process, so every failure is contained here and the
+                    // window is simply skipped.
+                    // Every top-level window consumes one Z-order slot, including
+                    // filtered siblings. Incrementing only on the skip branches
+                    // gives adjacent windows the same rank and makes their sort
+                    // order unstable between gestures.
+                    int myRank = rank++;
+                    // Single predicate serves filter AND log: no double evaluation,
+                    // no second copy to drift out of sync. Memoized because the
+                    // owner-chain rule evaluates the root as well.
+                    string why = EligibilityMemoized(hwnd, ignoreMemo);
+                    if (why != null)
                     {
-                        Exe = exe,
-                        Key = key,
-                        ReprHwnd = hwnd,
-                        Rank = myRank,
-                        OwnEntry = ownEntry,
-                        // topmost windows sit at the head of the raw Z-order but
-                        // usually haven't been activated recently (PowerToys
-                        // CropAndLock crops, always-on-top tools, ...); sorting
-                        // them raw would let one stale overlay hog the top of
-                        // every Alt+Tab cycle, so they are demoted below
-                        Topmost = (ex & NativeMethods.WS_EX_TOPMOST) != 0
-                    };
-                    var t = new StringBuilder(256);
-                    NativeMethods.GetWindowTextW(hwnd, t, 256);
-                    e.Title = t.ToString();
-                    byKey[key] = e;
-                    order.Add(e);
-                    if (ownEntry && _log != null)
-                        Log("  own entry (WS_EX_APPWINDOW) 0x" + hwnd.ToInt64().ToString("X")
-                            + " \"" + LogText(e.Title) + "\"");
-                }
-                return true;
-              }
-              catch { return true; }   // skip this window; never throw across the callback boundary
-            }, IntPtr.Zero);
-            RankForegroundHistory(order);
-            return order;
+                        // Verbose only: this fires for EVERY top-level window on the
+                        // machine (~900 here) on EVERY Alt+Tab, and each Log is a
+                        // Flush() to disk on the startup path - which pushed the
+                        // first paint past 300ms and exhausted the 8MB log cap
+                        // within minutes. Without --log-verbose these lines carry
+                        // no information anyway (titles are redacted).
+                        if (_logVerbose)
+                            Log("  skip 0x" + hwnd.ToInt64().ToString("X") + " [" + ClassNameOf(hwnd)
+                                + "] \"" + LogText(GetWindowTitle(hwnd)) + "\" - " + why);
+                        return true;
+                    }
+                    // The predicate already vetted that an exe resolves; re-resolve
+                    // here to obtain the value itself.
+                    string exe = WindowExe(hwnd);
+                    // Do not manufacture an entry for an ineligible current window,
+                    // and do not let a sibling take its place. Applying this before
+                    // the owned-popup branch gives both kinds of entry one rule.
+                    if (filterCurrentExe
+                        && string.Equals(exe, currentExe, StringComparison.OrdinalIgnoreCase)
+                        && hwnd != currentHwnd) return true;
+                    int ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
+                    // WS_EX_APPWINDOW alone does not change per-window grouping:
+                    // Electron main windows commonly set it. The flag remains useful
+                    // for diagnostics and for windows representing a hidden owner.
+                    bool ownEntry = (ex & NativeMethods.WS_EX_APPWINDOW) != 0
+                        && NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero;
+                    string key = exe + "|" + hwnd.ToInt64().ToString("X");
+                    AppEntry e;
+                    if (!byKey.TryGetValue(key, out e))
+                    {
+                        e = new AppEntry
+                        {
+                            Exe = exe,
+                            Key = key,
+                            ReprHwnd = hwnd,
+                            Rank = myRank,
+                            OwnEntry = ownEntry,
+                            // topmost windows sit at the head of the raw Z-order but
+                            // usually haven't been activated recently (PowerToys
+                            // CropAndLock crops, always-on-top tools, ...); sorting
+                            // them raw would let one stale overlay hog the top of
+                            // every Alt+Tab cycle, so they are demoted below
+                            Topmost = (ex & NativeMethods.WS_EX_TOPMOST) != 0
+                        };
+                        var t = new StringBuilder(256);
+                        NativeMethods.GetWindowTextW(hwnd, t, 256);
+                        e.Title = t.ToString();
+                        byKey[key] = e;
+                        order.Add(e);
+                        if (ownEntry && _log != null)
+                            Log("  own entry (WS_EX_APPWINDOW) 0x" + hwnd.ToInt64().ToString("X")
+                                + " \"" + LogText(e.Title) + "\"");
+                    }
+                    return true;
+                  }
+                  catch { return true; }   // skip this window; never throw across the callback boundary
+                }, IntPtr.Zero);
+                RankForegroundHistory(order);
+                return order;
+            }
+            finally
+            {
+                _exeMemoActive = false;
+                _exeMemo.Clear();
+            }
         }
 
         static void StartSession(bool reverse)
@@ -2731,8 +2808,10 @@ namespace AppHopper
             if (!foregroundWasObserved && current != null && !current.Topmost)
             {
                 foreach (var entry in entries)
-                    if (entry != current && !entry.Topmost && (previous == null || entry.Rank < previous.Rank)) previous = entry;
-                if (previous != null && (previous.Mru >= 0 || previous.Rank <= current.Rank)) previous = null;
+                {
+                    if (entry == current || entry.Topmost || entry.Rank <= current.Rank) continue;
+                    if (previous == null || entry.Rank < previous.Rank) previous = entry;
+                }
             }
             entries.Sort(delegate(AppEntry a, AppEntry b)
             {
@@ -3003,6 +3082,7 @@ namespace AppHopper
             _committing = true;
             _handoffLastReleaseTime = 0;
             _handoffInterveningInput = false;
+            bool armWatermark = false;
             try
             {
                 // Capture the target before any DoEvents can run: a nested
@@ -3116,8 +3196,11 @@ namespace AppHopper
                 // can vouch for. A deferred request (deferred == true) is
                 // recorded by the worker that performs it.
                 if (ok && !deferred)
+                {
                     RememberActivation(_lastResolvedSource != IntPtr.Zero ? _lastResolvedSource : historySource,
                         _landedUwpFrame != IntPtr.Zero ? _landedUwpFrame : target);
+                    armWatermark = true;
+                }
                 // Sub-stage split of the hand-over: panel claim, the switch
                 // itself, and the post-switch landing wait. A tail sample can
                 // only be attributed to one of these once each is measured.
@@ -3143,7 +3226,7 @@ namespace AppHopper
             finally
             {
                 if (!_session && !_deferredPending && !_swallowMouseUp) UninstallMouseHook();
-                FinishForegroundHandoff();
+                FinishForegroundHandoff(armWatermark);
                 // Replay a Tab the hook swallowed while this commit was in
                 // flight. Posted, not called, so the pump runs it only after
                 // this frame is fully unwound.
@@ -3213,7 +3296,11 @@ namespace AppHopper
                 EndSession();
                 Log("cancel");
             }
-            finally { _committing = false; }
+            finally
+            {
+                _committing = false;
+                ReconcileForeground(true);
+            }
         }
 
 
@@ -3278,7 +3365,11 @@ namespace AppHopper
                 EndSession();
                 Log("session aborted: no windows left");
             }
-            finally { _committing = false; }
+            finally
+            {
+                _committing = false;
+                ReconcileForeground(true);
+            }
         }
 
         // ================= live refresh =================
@@ -3649,12 +3740,16 @@ namespace AppHopper
                         CancelDeferredActivation();
                         var activate = Stopwatch.StartNew();
                         _committing = true;
+                        bool completed = false;
                         try
                         {
                             bool ok = ForceForeground(target);
                             if (ok)
+                            {
                                 RememberActivation(_lastResolvedSource != IntPtr.Zero ? _lastResolvedSource : source,
                                     _landedUwpFrame != IntPtr.Zero ? _landedUwpFrame : target);
+                                completed = true;
+                            }
                             HealthLog("activation-deferred completed ok=" + ok
                                 + " foreground=0x" + NativeMethods.GetForegroundWindow().ToInt64().ToString("X")
                                 + " elapsed=" + activate.ElapsedMilliseconds + " ticket=" + ticket);
@@ -3662,7 +3757,7 @@ namespace AppHopper
                         catch (Exception ex) { HealthLog("activation-deferred failed=" + ex.GetType().Name + " ticket=" + ticket); }
                         finally
                         {
-                            FinishForegroundHandoff();
+                            FinishForegroundHandoff(completed);
                             if (_pendingStart)
                             {
                                 _pendingStart = false;
@@ -6547,6 +6642,109 @@ namespace AppHopper
                     "a window above the foreground displaced a known target");
             });
 
+            Test("unobserved Z-order fallback ignores windows above current and recovers prior MRU window", delegate
+            {
+                var pinned = new AppEntry { ReprHwnd = new IntPtr(1), Rank = 10, Mru = 0 };
+                var above = new AppEntry { ReprHwnd = new IntPtr(2), Rank = 4 };
+                var realPrev = new AppEntry { ReprHwnd = new IntPtr(3), Rank = 12, Mru = 3 };
+                var stale = new AppEntry { ReprHwnd = new IntPtr(4), Rank = 20, Mru = 1 };
+                var entries = new List<AppEntry> { above, pinned, realPrev, stale };
+
+                bool hasPin = SortSessionEntries(pinned.ReprHwnd, entries, false);
+                Check(entries[Logic.InitialIndex(entries.Count, false, hasPin)] == realPrev,
+                    "unobserved Z-order fallback did not recover the window behind current");
+            });
+
+            Test("ineligible foreground events do not pollute MRU or overwrite last eligible window", delegate
+            {
+                var saved = new List<ForegroundWindow>(_mru);
+                var observed = _observedForeground;
+                bool hadWatermark = _hasForegroundWatermark;
+                try
+                {
+                    using (var a = new GroupingTestForm())
+                    using (var b = new GroupingTestForm())
+                    using (var hidden = new GroupingTestForm())
+                    {
+                        a.SetBounds(40, 40, 200, 100);
+                        b.SetBounds(60, 60, 200, 100);
+                        hidden.SetBounds(80, 80, 200, 100);
+                        a.Show(); b.Show();
+                        Application.DoEvents();
+                        IntPtr hiddenHwnd = hidden.Handle;
+                        GC.KeepAlive(hiddenHwnd);
+                        Check(AltTabIneligibilityReason(hiddenHwnd) != null, "hidden fixture is unexpectedly eligible");
+
+                        _mru.Clear();
+                        _observedForeground = new ForegroundWindow();
+                        _hasForegroundWatermark = false;
+
+                        HandleForegroundEvent(a.Handle, 100, 100, false);
+                        HandleForegroundEvent(hiddenHwnd, 200, 200, false);
+                        HandleForegroundEvent(hiddenHwnd, 900, 900, false);
+                        Check(_observedForeground.Hwnd == RepresentativeOf(a.Handle),
+                            "ineligible foreground event overwrote last eligible window");
+                        Check(!_mru.Exists(e => e.Hwnd == hiddenHwnd),
+                            "ineligible window entered MRU");
+
+                        HandleForegroundEvent(b.Handle, 1000, 1000, false);
+                        Check(_observedForeground.Hwnd == RepresentativeOf(b.Handle),
+                            "eligible foreground event did not update observed foreground");
+                        Check(_mru.Count > 0 && _mru[0].Hwnd == RepresentativeOf(a.Handle),
+                            "previous eligible window was not pushed to MRU head");
+
+                        SyncForegroundMru(hiddenHwnd);
+                        Check(_observedForeground.Hwnd == RepresentativeOf(b.Handle)
+                            && _mru.Count > 0 && _mru[0].Hwnd == RepresentativeOf(b.Handle)
+                            && !_mru.Exists(e => e.Hwnd == hiddenHwnd),
+                            "SyncForegroundMru polluted MRU with an ineligible window");
+                    }
+                }
+                finally
+                {
+                    _mru.Clear(); _mru.AddRange(saved);
+                    _observedForeground = observed;
+                    _hasForegroundWatermark = hadWatermark;
+                }
+            });
+
+            Test("rank history normalizes live owned popup handle to its root window", delegate
+            {
+                var saved = new List<ForegroundWindow>(_mru);
+                try
+                {
+                    using (var root = new GroupingTestForm())
+                    using (var popup = new GroupingTestForm())
+                    {
+                        root.SetBounds(40, 40, 200, 100);
+                        popup.SetBounds(80, 80, 200, 100);
+                        root.Show();
+                        popup.Owner = root;
+                        popup.Show();
+                        Application.DoEvents();
+                        _mru.Clear();
+                        _mru.Add(CaptureForeground(popup.Handle, 100));
+                        var entry = new AppEntry { ReprHwnd = root.Handle };
+                        RankForegroundHistory(new List<AppEntry> { entry });
+                        Check(entry.Mru == 0, "owned popup history handle did not match its root window");
+                    }
+                }
+                finally { _mru.Clear(); _mru.AddRange(saved); }
+            });
+
+            Test("shell desktop window is recognized so Explorer windows are not suppressed", delegate
+            {
+                using (var normal = new GroupingTestForm())
+                {
+                    normal.Show();
+                    Application.DoEvents();
+                    Check(IsShellDesktopOrTaskbar(NativeMethods.GetDesktopWindow()),
+                        "desktop window was not recognized as shell desktop/taskbar");
+                    Check(!IsShellDesktopOrTaskbar(normal.Handle),
+                        "normal window was misclassified as shell desktop/taskbar");
+                }
+            });
+
             Test("activation history compares normalized windows", delegate
             {
                 var saved = new List<ForegroundWindow>(_mru);
@@ -7990,7 +8188,7 @@ namespace AppHopper
             // Parsec need not generate a WTS session notification: probe the
             // input chain and recover at an idle boundary independently.
             _hookHealthTimer = new System.Windows.Forms.Timer { Interval = 250 };
-            _hookHealthTimer.Tick += delegate { HookHealthTick(HookClock.ElapsedMilliseconds); };
+            _hookHealthTimer.Tick += delegate { ReconcileForeground(); HookHealthTick(HookClock.ElapsedMilliseconds); };
             _hookHealthTimer.Start();
 
             // Live refresh: catches windows closed while the overlay is up.
