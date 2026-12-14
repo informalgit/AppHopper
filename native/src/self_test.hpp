@@ -224,6 +224,20 @@ inline int RunSelfTests() {
         Check(DesiredHookHealthIntervalMs(false, 45000) == 30000, "deep idle did not select 30000ms");
     });
 
+    RunTest("hook keys deferral gating", [] {
+        int64_t since = 0;
+        HookKeysGate g = EvaluateHookKeysGate(false, true, since, 1000);
+        Check(g.defer && !g.logRecoveryProceeding && since == 1000, "initial keys down did not defer");
+        g = EvaluateHookKeysGate(false, true, since, 3500);
+        Check(!g.defer && !g.logRecoveryProceeding, "routine probe logged recovery proceeding");
+        g = EvaluateHookKeysGate(false, false, since, 3600);
+        Check(!g.defer && since == 0, "keys release did not reset timestamp");
+        g = EvaluateHookKeysGate(true, true, since, 5000);
+        Check(g.defer && !g.logRecoveryProceeding && since == 5000, "recovery keys down did not defer");
+        g = EvaluateHookKeysGate(true, true, since, 7000);
+        Check(!g.defer && g.logRecoveryProceeding && since == 7000, "recovery proceeding did not log");
+    });
+
     RunTest("autostart task XML round-trips and validates executable and SID", [] {
         std::wstring sid = L"S-1-5-21-1000-2000-3000-1001";
         std::wstring exe = L"C:\\Portable\\AppHopper\\AppHopper.exe";

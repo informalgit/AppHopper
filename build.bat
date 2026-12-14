@@ -1,5 +1,5 @@
 @echo off
-rem Build AppHopper.exe with the C# compiler that ships with Windows.
+rem Build AppHopper.exe from the native C++20 implementation (AppHopper.cs kept as reference).
 rem Compile a same-directory candidate first; keep the current binary on errors.
 setlocal
 rem Prefer the system tools over anything earlier on PATH (a Git/Cygwin shell
@@ -24,11 +24,27 @@ rem installed binary and any running instance exactly as they were.
 set "BUILD=%~dp0AppHopper.build-%RANDOM%-%RANDOM%.exe"
 if exist "%BUILD%" goto choose_build
 
-set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-if not exist "%CSC%" set "CSC=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-if not exist "%CSC%" goto compiler_missing
-"%CSC%" -nologo -target:winexe -platform:anycpu -optimize+ -win32manifest:app.manifest -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:Microsoft.CSharp.dll -out:"%BUILD%" AppHopper.cs
+call :resolve_toolchain
+if errorlevel 1 goto compiler_missing
+
+set "RES=%TEMP%\AppHopper-native-%RANDOM%-%RANDOM%.o"
+pushd "%~dp0native"
+if errorlevel 1 (
+  set "RESULT=1"
+  goto compile_failed
+)
+"%WINDRES%" -DAPPHOPPER_EMBED_MANIFEST app.rc -O coff -o "%RES%"
 set "RESULT=%ERRORLEVEL%"
+popd
+if not "%RESULT%"=="0" (
+  echo [FAIL] windres failed.
+  del /q "%RES%" >nul 2>&1
+  goto compile_failed
+)
+
+"%CXX%" -std=c++20 -O2 -s -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -mwindows -municode -static -static-libgcc -static-libstdc++ native\src\main.cpp "%RES%" -o "%BUILD%" -ldwmapi -lwinhttp -lole32 -loleaut32 -luuid -lshcore -lwtsapi32 -lbcrypt -lversion -ladvapi32 -lshell32 -lgdi32 -luser32 -lwindowscodecs -ltaskschd
+set "RESULT=%ERRORLEVEL%"
+del /q "%RES%" >nul 2>&1
 if not "%RESULT%"=="0" goto compile_failed
 if not exist "%BUILD%" (
   set "RESULT=1"
@@ -106,7 +122,7 @@ goto finish
 
 :compiler_missing
 set "RESULT=1"
-echo [FAIL] Could not find csc.exe under %SystemRoot%\Microsoft.NET\Framework64 or Framework (v4.0.30319^).
+echo [FAIL] No C++20 compiler or windres found. Set APPHOPPER_CXX / APPHOPPER_WINDRES or add g++/clang++ to PATH.
 goto finish
 
 :compile_failed
@@ -205,4 +221,32 @@ if /I not "%TASK:~0,11%"=="\AppHopper-" exit /b 0
 schtasks /query /tn "%TASK%" /xml 2>nul | findstr /I /C:"<Command>%TARGET%</Command>" >nul
 if errorlevel 1 exit /b 0
 schtasks /end /tn "%TASK%" >nul 2>&1
+exit /b 0
+
+:resolve_toolchain
+if defined APPHOPPER_CXX (
+  set "CXX=%APPHOPPER_CXX%"
+) else if not defined CXX (
+  for /f "delims=" %%P in ('where g++ 2^>nul') do if not defined CXX set "CXX=%%P"
+)
+if not defined CXX if exist "C:\Strawberry\c\bin\g++.exe" set "CXX=C:\Strawberry\c\bin\g++.exe"
+if not defined CXX if exist "C:\msys64\ucrt64\bin\g++.exe" set "CXX=C:\msys64\ucrt64\bin\g++.exe"
+if not defined CXX if exist "C:\msys64\mingw64\bin\g++.exe" set "CXX=C:\msys64\mingw64\bin\g++.exe"
+if not defined CXX (
+  for /f "delims=" %%P in ('where clang++ 2^>nul') do if not defined CXX set "CXX=%%P"
+)
+if not defined CXX exit /b 1
+
+if defined APPHOPPER_WINDRES (
+  set "WINDRES=%APPHOPPER_WINDRES%"
+) else if not defined WINDRES (
+  for %%D in ("%CXX%") do if exist "%%~dpDwindres.exe" set "WINDRES=%%~dpDwindres.exe"
+)
+if not defined WINDRES (
+  for /f "delims=" %%P in ('where windres 2^>nul') do if not defined WINDRES set "WINDRES=%%P"
+)
+if not defined WINDRES (
+  for /f "delims=" %%P in ('where llvm-windres 2^>nul') do if not defined WINDRES set "WINDRES=%%P"
+)
+if not defined WINDRES exit /b 1
 exit /b 0

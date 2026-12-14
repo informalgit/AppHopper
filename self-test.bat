@@ -1,30 +1,38 @@
 @echo off
-rem Runs the regression suites that live inside AppHopper.exe. There is no
-rem separate test project: every check is compiled in and reachable through
-rem --self-test plus two opt-in suites; this script just builds and calls them.
+rem Runs the native C++20 regression suites and benchmarks via --self-test
+rem plus optional suites (--hook-health, --startup-bench, --idle-bench).
 cd /d "%~dp0"
 setlocal
 set "BUILD=%TEMP%\AppHopper-selftest-%RANDOM%-%RANDOM%.exe"
 rem No app.manifest here on purpose: the suite needs no elevation, so it can
 rem run next to the always-elevated installed instance without a UAC prompt.
-set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-if not exist "%CSC%" set "CSC=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-if not exist "%CSC%" (
-  echo [FAIL] Could not find csc.exe under %SystemRoot%\Microsoft.NET\Framework64 or Framework ^(v4.0.30319^).
+if defined APPHOPPER_CXX (
+  set "CXX=%APPHOPPER_CXX%"
+) else if not defined CXX (
+  for /f "delims=" %%P in ('where g++ 2^>nul') do if not defined CXX set "CXX=%%P"
+)
+if not defined CXX if exist "C:\Strawberry\c\bin\g++.exe" set "CXX=C:\Strawberry\c\bin\g++.exe"
+if not defined CXX if exist "C:\msys64\ucrt64\bin\g++.exe" set "CXX=C:\msys64\ucrt64\bin\g++.exe"
+if not defined CXX if exist "C:\msys64\mingw64\bin\g++.exe" set "CXX=C:\msys64\mingw64\bin\g++.exe"
+if not defined CXX (
+  for /f "delims=" %%P in ('where clang++ 2^>nul') do if not defined CXX set "CXX=%%P"
+)
+if not defined CXX (
+  echo [FAIL] No C++20 compiler found. Set APPHOPPER_CXX or add g++/clang++ to PATH.
   set "RESULT=1"
   goto cleanup
 )
-"%CSC%" -nologo -target:exe -platform:anycpu -optimize+ -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:Microsoft.CSharp.dll -out:"%BUILD%" AppHopper.cs
+
+"%CXX%" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -mconsole -municode -static -static-libgcc -static-libstdc++ native\src\main.cpp -o "%BUILD%" -ldwmapi -lwinhttp -lole32 -loleaut32 -luuid -lshcore -lwtsapi32 -lbcrypt -lversion -ladvapi32 -lshell32 -lgdi32 -luser32 -lwindowscodecs -ltaskschd
 if errorlevel 1 (
   set "RESULT=%errorlevel%"
   goto cleanup
 )
+
 "%BUILD%" --self-test
 set "RESULT=%errorlevel%"
 if not "%RESULT%"=="0" goto cleanup
-rem Optional suites; pass --hook-health and/or --icon-latency (any order).
-rem --hook-health installs/removes real hooks and sends tagged F24 ups, so it
-rem needs an unlocked interactive desktop. Neither suite needs elevation.
+
 if "%~1"=="" goto cleanup
 for %%A in (%*) do call :run_optional "%%~A"
 goto cleanup
@@ -34,14 +42,16 @@ del /q "%BUILD%" >nul 2>&1
 exit /b %RESULT%
 
 :run_optional
-if /i "%~1"=="--hook-health" goto run_hook
-if /i "%~1"=="--icon-latency" goto run_icon
-exit /b 0
-:run_hook
-"%BUILD%" --hook-health-test
-if errorlevel 1 set "RESULT=1"
-exit /b 0
-:run_icon
-"%BUILD%" --icon-latency-test
-if errorlevel 1 set "RESULT=1"
+if /i "%~1"=="--hook-health" (
+  "%BUILD%" --hook-health-test
+  if errorlevel 1 set "RESULT=1"
+)
+if /i "%~1"=="--startup-bench" (
+  "%BUILD%" --startup-bench
+  if errorlevel 1 set "RESULT=1"
+)
+if /i "%~1"=="--idle-bench" (
+  "%BUILD%" --idle-bench 60
+  if errorlevel 1 set "RESULT=1"
+)
 exit /b 0

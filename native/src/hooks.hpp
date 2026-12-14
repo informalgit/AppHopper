@@ -322,6 +322,25 @@ inline bool HookInputNeedsProbe(uint32_t lastInputTime) {
     return lastInputTime != g_hooks.lastCheckedInputTime && lastInputTime != g_hooks.lastProbeInputTime;
 }
 
+struct HookKeysGate {
+    bool defer = false;
+    bool logRecoveryProceeding = false;
+};
+
+inline HookKeysGate EvaluateHookKeysGate(bool needsRecovery, bool keysDown,
+                                         int64_t& keysDownSince, int64_t nowMs) {
+    if (!keysDown) {
+        keysDownSince = 0;
+        return {};
+    }
+    if (keysDownSince == 0) keysDownSince = nowMs;
+    if (nowMs - keysDownSince < kHookRecoveryKeysBlockMs) {
+        return HookKeysGate{true, false};
+    }
+    keysDownSince = nowMs;
+    return HookKeysGate{false, needsRecovery};
+}
+
 inline void HookHealthTick(int64_t nowMs) {
     if (g_exitRequested || !g_act.enabled || g_session || g_committing) return;
     if (!HookInputDesktopAvailable()) {
@@ -333,14 +352,6 @@ inline void HookHealthTick(int64_t nowMs) {
     if (g_hooks.desktopUnavailable) {
         g_hooks.desktopUnavailable = false;
         RequestHookRecovery("input desktop available again");
-    }
-    if (HookKeysDown()) {
-        if (g_hooks.keysDownSince == 0) g_hooks.keysDownSince = nowMs;
-        if (nowMs - g_hooks.keysDownSince < kHookRecoveryKeysBlockMs) return;
-        g_log.HealthLog("hook recovery proceeding despite keys held down");
-        g_hooks.keysDownSince = nowMs;
-    } else {
-        g_hooks.keysDownSince = 0;
     }
     if (g_hooks.probeSentAt >= 0) {
         if (g_hooks.probeSeen) {
@@ -358,12 +369,24 @@ inline void HookHealthTick(int64_t nowMs) {
             return;
         }
     }
-    if (nowMs < g_hooks.nextProbeAt) return;
+    if (nowMs < g_hooks.nextProbeAt) {
+        g_hooks.keysDownSince = 0;
+        return;
+    }
     if (g_hooks.kbHook && g_hooks.recoveryReason.empty() && !g_hooks.awaitingVerification) {
         LASTINPUTINFO li{sizeof(li), 0};
-        if (!GetLastInputInfo(&li) || !HookInputNeedsProbe(li.dwTime)) return;
+        if (!GetLastInputInfo(&li) || !HookInputNeedsProbe(li.dwTime)) {
+            g_hooks.keysDownSince = 0;
+            return;
+        }
     }
-    if (!g_hooks.kbHook || !g_hooks.recoveryReason.empty()) {
+    bool needsRecovery = (!g_hooks.kbHook || !g_hooks.recoveryReason.empty());
+    HookKeysGate gate = EvaluateHookKeysGate(needsRecovery, HookKeysDown(), g_hooks.keysDownSince, nowMs);
+    if (gate.defer) return;
+    if (gate.logRecoveryProceeding) {
+        g_log.HealthLog("hook recovery proceeding despite keys held down");
+    }
+    if (needsRecovery) {
         std::string r = g_hooks.recoveryReason.empty() ? "missing hook" : g_hooks.recoveryReason;
         if (!InstallKeyboardHook(r)) {
             g_hooks.nextProbeAt = nowMs + 5000;

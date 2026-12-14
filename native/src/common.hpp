@@ -54,7 +54,7 @@
 
 namespace apphopper {
 
-inline constexpr const wchar_t* kAppVersion = L"1.4.7";
+inline constexpr const wchar_t* kAppVersion = L"1.5.0";
 inline constexpr const wchar_t* kSettingsKey = L"Software\\AppHopper";
 inline constexpr int kDefaultPopupDelayMs = 80;
 inline constexpr int kMaxPopupDelayMs = 1000;
