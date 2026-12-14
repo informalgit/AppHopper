@@ -28,21 +28,15 @@ call :resolve_toolchain
 if errorlevel 1 goto compiler_missing
 
 set "RES=%TEMP%\AppHopper-native-%RANDOM%-%RANDOM%.o"
-pushd "%~dp0native"
-if errorlevel 1 (
-  set "RESULT=1"
-  goto compile_failed
-)
 "%WINDRES%" -DAPPHOPPER_EMBED_MANIFEST app.rc -O coff -o "%RES%"
 set "RESULT=%ERRORLEVEL%"
-popd
 if not "%RESULT%"=="0" (
   echo [FAIL] windres failed.
   del /q "%RES%" >nul 2>&1
   goto compile_failed
 )
 
-"%CXX%" -std=c++20 -O2 -s -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -mwindows -municode -static -static-libgcc -static-libstdc++ native\src\main.cpp "%RES%" -o "%BUILD%" -ldwmapi -lwinhttp -lole32 -loleaut32 -luuid -lshcore -lwtsapi32 -lbcrypt -lversion -ladvapi32 -lshell32 -lgdi32 -luser32 -lwindowscodecs -ltaskschd
+"%CXX%" -std=c++20 -O2 -s -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -mwindows -municode -static -static-libgcc -static-libstdc++ src\main.cpp "%RES%" -o "%BUILD%" -ldwmapi -lwinhttp -lole32 -loleaut32 -luuid -lshcore -lwtsapi32 -lbcrypt -lversion -ladvapi32 -lshell32 -lgdi32 -luser32 -lwindowscodecs -ltaskschd
 set "RESULT=%ERRORLEVEL%"
 del /q "%RES%" >nul 2>&1
 if not "%RESULT%"=="0" goto compile_failed

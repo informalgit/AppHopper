@@ -74,7 +74,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDPIAware();
 
     apphopper::g_log.InitHealth(apphopper::LocalHealthLogPath());
-    apphopper::g_log.HealthLog(std::string("AppHopper v1.4.7-native starting enabled=") +
+    apphopper::g_log.HealthLog(std::string("AppHopper v") + apphopper::WideToUtf8(apphopper::kAppVersion) +
+                               "-native starting enabled=" +
                                (apphopper::g_act.enabled ? "True" : "False") +
                                " startupInitMs=" + std::to_string(apphopper::QpcToMs(apphopper::QpcNow() - entryQpc)));
     if (logRequested) apphopper::g_log.OpenVerboseLog();
@@ -98,7 +99,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = apphopper::WM_APP_TRAY;
     nid.hIcon = apphopper::g_app.trayIcon;
-    std::swprintf(nid.szTip, 128, L"AppHopper %s - Alt+Tab across windows", apphopper::kAppVersion);
+    std::wstring tip = apphopper::FormatTrayTooltip(apphopper::kAppVersion);
+    std::wcsncpy(nid.szTip, tip.c_str(), 127);
+    nid.szTip[127] = L'\0';
     apphopper::g_app.trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 
     SetTimer(apphopper::g_app.msgHwnd, apphopper::kTimerHookHealth, 2000, nullptr);

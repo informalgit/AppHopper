@@ -23,7 +23,7 @@ if not defined CXX (
   goto cleanup
 )
 
-"%CXX%" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -mconsole -municode -static -static-libgcc -static-libstdc++ native\src\main.cpp -o "%BUILD%" -ldwmapi -lwinhttp -lole32 -loleaut32 -luuid -lshcore -lwtsapi32 -lbcrypt -lversion -ladvapi32 -lshell32 -lgdi32 -luser32 -lwindowscodecs -ltaskschd
+"%CXX%" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type -mconsole -municode -static -static-libgcc -static-libstdc++ src\main.cpp -o "%BUILD%" -ldwmapi -lwinhttp -lole32 -loleaut32 -luuid -lshcore -lwtsapi32 -lbcrypt -lversion -ladvapi32 -lshell32 -lgdi32 -luser32 -lwindowscodecs -ltaskschd
 if errorlevel 1 (
   set "RESULT=%errorlevel%"
   goto cleanup

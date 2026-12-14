@@ -238,6 +238,17 @@ inline int RunSelfTests() {
         Check(!g.defer && g.logRecoveryProceeding && since == 7000, "recovery proceeding did not log");
     });
 
+    RunTest("tray tooltip formats full version without truncation", [] {
+        std::wstring tip = FormatTrayTooltip(kAppVersion);
+        std::wstring expected = std::wstring(L"AppHopper ") + kAppVersion + L" - Alt+Tab across windows";
+        Check(tip == expected, "tray tooltip text mismatch");
+        wchar_t buf[128]{};
+        std::wcsncpy(buf, tip.c_str(), 127);
+        buf[127] = L'\0';
+        Check(std::wstring(buf) == expected && std::wstring(buf).find(kAppVersion) != std::wstring::npos,
+              "tray tooltip buffer truncated version");
+    });
+
     RunTest("autostart task XML round-trips and validates executable and SID", [] {
         std::wstring sid = L"S-1-5-21-1000-2000-3000-1001";
         std::wstring exe = L"C:\\Portable\\AppHopper\\AppHopper.exe";

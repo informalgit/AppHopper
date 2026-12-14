@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <memory>
 #include <stdexcept>
@@ -55,6 +56,9 @@
 namespace apphopper {
 
 inline constexpr const wchar_t* kAppVersion = L"1.5.0";
+inline std::wstring FormatTrayTooltip(const wchar_t* version) {
+    return std::wstring(L"AppHopper ") + (version ? version : L"") + L" - Alt+Tab across windows";
+}
 inline constexpr const wchar_t* kSettingsKey = L"Software\\AppHopper";
 inline constexpr int kDefaultPopupDelayMs = 80;
 inline constexpr int kMaxPopupDelayMs = 1000;
