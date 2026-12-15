@@ -71,6 +71,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetProcessDPIAware();
 
     apphopper::g_log.InitHealth(apphopper::LocalHealthLogPath());
@@ -102,7 +103,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::wstring tip = apphopper::FormatTrayTooltip(apphopper::kAppVersion);
     std::wcsncpy(nid.szTip, tip.c_str(), 127);
     nid.szTip[127] = L'\0';
-    apphopper::g_app.trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    apphopper::EnsureTrayIcon(false);
 
     SetTimer(apphopper::g_app.msgHwnd, apphopper::kTimerHookHealth, 2000, nullptr);
     if (!apphopper::g_app.updateSignal.empty()) SetTimer(apphopper::g_app.msgHwnd, apphopper::kTimerUpdateSignal, 500, nullptr);

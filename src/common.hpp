@@ -55,7 +55,7 @@
 
 namespace apphopper {
 
-inline constexpr const wchar_t* kAppVersion = L"1.5.0";
+inline constexpr const wchar_t* kAppVersion = L"1.5.1";
 inline std::wstring FormatTrayTooltip(const wchar_t* version) {
     return std::wstring(L"AppHopper ") + (version ? version : L"") + L" - Alt+Tab across windows";
 }
@@ -88,6 +88,7 @@ inline constexpr UINT_PTR kTimerIconRefresh = 5;
 inline constexpr UINT_PTR kTimerUpdateSignal = 6;
 inline constexpr UINT_PTR kTimerWarmup = 7;
 inline constexpr UINT_PTR kTimerFirstPump = 8;
+inline constexpr UINT_PTR kTimerTrayRetry = 9;
 
 inline constexpr UINT kTrayIconId = 1;
 inline constexpr UINT kMenuToggle = 1001;

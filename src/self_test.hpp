@@ -249,6 +249,40 @@ inline int RunSelfTests() {
               "tray tooltip buffer truncated version");
     });
 
+    RunTest("overlay reveal promotes demoted panel and chrome above topmost windows", [] {
+        Check(g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr)), "CreateOverlayWindows failed");
+        HWND competing = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                         L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                         10, 10, 80, 80, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        Check(competing != nullptr, "failed to create competing topmost window");
+        SetWindowPos(g_renderer.panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(g_renderer.chromeHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        logic::OverlayLayout L{};
+        logic::ComputeLayout(RECT{0, 0, 1920, 1080}, 4, 1.0, L);
+        bool ok = g_renderer.RevealOverlay(L, competing);
+        Check(ok, "RevealOverlay reported buried overlay");
+        Check(IsWindowVisible(g_renderer.panelHwnd) && IsWindowVisible(g_renderer.chromeHwnd),
+              "overlay windows not visible after reveal");
+        Check((GetWindowLongW(g_renderer.panelHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 &&
+              (GetWindowLongW(g_renderer.chromeHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0,
+              "overlay lost WS_EX_TOPMOST");
+        Check(!OverlayRenderer::IsWindowBuriedBelow(g_renderer.chromeHwnd, g_renderer.panelHwnd),
+              "chrome buried below panel");
+        Check(!OverlayRenderer::IsWindowBuriedBelow(g_renderer.panelHwnd, competing),
+              "panel buried below competing topmost window");
+        DestroyWindow(competing);
+        g_renderer.DestroyOverlayWindows();
+    });
+
+    RunTest("TaskbarCreated message filter and VDM RPC disconnect detection", [] {
+        Check(g_app.taskbarCreatedMsg != 0, "TaskbarCreated message not registered");
+        Check(ChangeWindowMessageFilterEx(g_app.msgHwnd, g_app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr) != FALSE,
+              "ChangeWindowMessageFilterEx failed");
+        Check(IsVdmRpcDisconnected(static_cast<HRESULT>(0x800706BAL)), "RPC_S_SERVER_UNAVAILABLE not detected");
+        Check(IsVdmRpcDisconnected(static_cast<HRESULT>(0x80010108L)), "RPC_E_DISCONNECTED not detected");
+        Check(!IsVdmRpcDisconnected(S_OK), "S_OK falsely flagged as RPC disconnect");
+    });
+
     RunTest("autostart task XML round-trips and validates executable and SID", [] {
         std::wstring sid = L"S-1-5-21-1000-2000-3000-1001";
         std::wstring exe = L"C:\\Portable\\AppHopper\\AppHopper.exe";

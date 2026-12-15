@@ -50,11 +50,23 @@ inline void InitVirtualDesktopManager() {
                      IID_IVirtualDesktopManager, g_vdm.PutVoid());
 }
 
+inline bool IsVdmRpcDisconnected(HRESULT hr) {
+    return hr == static_cast<HRESULT>(0x800706BAL) ||
+           hr == static_cast<HRESULT>(0x80010108L) ||
+           hr == static_cast<HRESULT>(0x800706BEL);
+}
+
 inline bool OnCurrentDesktop(HWND hwnd, bool fallback = true) {
     if (!g_vdm) InitVirtualDesktopManager();
     if (!g_vdm) return fallback;
     BOOL on = FALSE;
-    if (FAILED(g_vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &on))) return fallback;
+    HRESULT hr = g_vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &on);
+    if (IsVdmRpcDisconnected(hr)) {
+        g_vdm.Reset();
+        InitVirtualDesktopManager();
+        if (g_vdm) hr = g_vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &on);
+    }
+    if (FAILED(hr)) return fallback;
     return on != FALSE;
 }
 

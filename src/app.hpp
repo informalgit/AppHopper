@@ -36,9 +36,67 @@ struct AppState {
     int64_t startupQpc = 0;
     std::wstring updateSignal;
     bool wtsRegistered = false;
+    UINT taskbarCreatedMsg = 0;
+    HWND lastShellTrayWnd = nullptr;
+    int trayRetryCount = 0;
 };
 
 inline AppState g_app;
+
+inline void EnsureTrayIcon(bool forceReadd, const char* reason = nullptr) {
+    if (!g_app.nid.hWnd || !IsWindow(g_app.nid.hWnd)) return;
+    g_app.lastShellTrayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (forceReadd && g_app.trayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &g_app.nid);
+        g_app.trayAdded = false;
+    }
+    if (!g_app.trayAdded) {
+        g_app.trayAdded = Shell_NotifyIconW(NIM_ADD, &g_app.nid) != FALSE;
+        if (g_app.trayAdded) {
+            g_app.trayRetryCount = 0;
+            if (g_app.msgHwnd) KillTimer(g_app.msgHwnd, kTimerTrayRetry);
+            if (reason) g_log.HealthLog(std::string("tray icon restored: ") + reason);
+        } else {
+            if (reason && g_app.trayRetryCount == 0) {
+                g_log.HealthLog(std::string("tray icon add failed: ") + reason + " err=" + std::to_string(GetLastError()));
+            }
+            if (g_app.msgHwnd && g_app.trayRetryCount < 15) {
+                g_app.trayRetryCount++;
+                SetTimer(g_app.msgHwnd, kTimerTrayRetry, 1000, nullptr);
+            }
+        }
+    }
+}
+
+inline void HandleShellRestart(const char* reason) {
+    g_windowStateEpoch++;
+    g_vdm.Reset();
+    InitVirtualDesktopManager();
+    g_renderer.InvalidateCache();
+    if (!g_session && g_renderer.panelHwnd && g_renderer.chromeHwnd) {
+        SetWindowPos(g_renderer.panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(g_renderer.panelHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(g_renderer.chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+    if (g_act.enabled) RequestHookRecovery(reason ? reason : "shell restart");
+    g_app.trayRetryCount = 0;
+    EnsureTrayIcon(true, reason);
+}
+
+inline void CheckShellRestarted() {
+    if (g_exitRequested || !g_app.nid.hWnd) return;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray && g_app.lastShellTrayWnd && tray != g_app.lastShellTrayWnd) {
+        HandleShellRestart("Shell_TrayWnd changed");
+        return;
+    }
+    if (!g_app.trayAdded && tray) {
+        EnsureTrayIcon(false, "tray missing");
+    }
+}
 
 inline double MonitorScale(HWND hwnd, RECT& workOut) {
     HMONITOR m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -108,11 +166,28 @@ inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tS
     g_renderer.RegisterThumbnails(g_app.apps, g_app.layout, g_app.pageStart);
     int64_t tThumbs = QpcNow();
 
-    g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
-                                    g_app.sessionLight, g_app.sessionAccent);
+    bool rendered = g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
+                                                   g_app.sessionLight, g_app.sessionAccent);
+    if (!rendered) {
+        g_log.HealthLog("overlay render retry after graphics reset");
+        rendered = g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
+                                                   g_app.sessionLight, g_app.sessionAccent);
+        if (!rendered) g_log.HealthLog("overlay render failed after retry");
+    }
     int64_t tChrome = QpcNow();
 
-    g_renderer.RevealOverlay(g_app.layout);
+    bool onTop = g_renderer.RevealOverlay(g_app.layout, g_app.sessionForeground);
+    if (!onTop && g_app.hInst) {
+        g_log.HealthLog("overlay buried after topmost bounce; recreating overlay windows");
+        g_renderer.DestroyOverlayWindows();
+        if (g_renderer.CreateOverlayWindows(g_app.hInst)) {
+            g_renderer.PreparePanel(g_app.layout, g_app.sessionLight, true);
+            g_renderer.RegisterThumbnails(g_app.apps, g_app.layout, g_app.pageStart);
+            g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
+                                            g_app.sessionLight, g_app.sessionAccent);
+            g_renderer.RevealOverlay(g_app.layout, g_app.sessionForeground);
+        }
+    }
     int64_t tReveal = QpcNow();
 
     g_hooks.pageStart = g_app.pageStart;
@@ -457,13 +532,18 @@ inline void RefreshEntries() {
                              g_app.layout.panelX + g_app.layout.panelW,
                              g_app.layout.panelY + g_app.layout.panelH};
     g_renderer.RegisterThumbnails(g_app.apps, g_app.layout, g_app.pageStart);
-    g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
-                                    g_app.sessionLight, g_app.sessionAccent);
-    g_renderer.RevealOverlay(g_app.layout);
+    if (!g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
+                                         g_app.sessionLight, g_app.sessionAccent)) {
+        g_log.HealthLog("overlay render retry after graphics reset");
+        g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
+                                        g_app.sessionLight, g_app.sessionAccent);
+    }
+    g_renderer.RevealOverlay(g_app.layout, g_app.sessionForeground);
 }
 
 inline void RefreshTick() {
     if (!g_session || g_committing || !g_app.overlayRevealed) return;
+    g_renderer.ReassertTopmostIfBuried(g_app.layout, g_app.sessionForeground);
     for (const auto& e : g_app.apps) {
         if (!IsWindow(e.reprHwnd) || !IsWindowVisible(e.reprHwnd) || HasDisqualifyingCloak(e.reprHwnd)) {
             RefreshEntries();
@@ -590,6 +670,10 @@ inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DispatchAppMsg(msg, wp);
         return 0;
     }
+    if (g_app.taskbarCreatedMsg != 0 && msg == g_app.taskbarCreatedMsg) {
+        HandleShellRestart("TaskbarCreated");
+        return 0;
+    }
     switch (msg) {
         case WM_WTSSESSION_CHANGE:
             g_windowStateEpoch++;
@@ -705,6 +789,7 @@ inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (g_session && !AltDown()) Commit();
                     break;
                 case kTimerHookHealth:
+                    CheckShellRestarted();
                     ReconcileForeground();
                     HookHealthTick(QpcToMs(QpcNow()));
                     UpdateHookHealthTimerInterval();
@@ -741,6 +826,12 @@ inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     KillTimer(hwnd, kTimerFirstPump);
                     g_log.HealthLog("startup message pump running at " + std::to_string(QpcToMs(QpcNow() - g_app.startupQpc)) + "ms");
                     break;
+                case kTimerTrayRetry:
+                    KillTimer(hwnd, kTimerTrayRetry);
+                    if (!g_exitRequested && !g_app.trayAdded && g_app.nid.hWnd) {
+                        EnsureTrayIcon(false, "tray retry");
+                    }
+                    break;
             }
             return 0;
     }
@@ -758,6 +849,10 @@ inline bool CreateMessageWindow(HINSTANCE hInst) {
     g_app.msgHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kMsgClass, L"", WS_POPUP,
                                     0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
     g_hooks.msgHwnd = g_app.msgHwnd;
+    g_app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    if (g_app.msgHwnd && g_app.taskbarCreatedMsg != 0) {
+        ChangeWindowMessageFilterEx(g_app.msgHwnd, g_app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
+    }
     return g_app.msgHwnd != nullptr;
 }
 

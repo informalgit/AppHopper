@@ -355,10 +355,7 @@ struct OverlayRenderer {
 
     bool HandleDCompError(HRESULT hr) {
         if (SUCCEEDED(hr)) return true;
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-            hr == static_cast<HRESULT>(0x88980804L) /*DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED*/) {
-            ReleaseGraphics();
-        }
+        ReleaseGraphics();
         return false;
     }
 
@@ -811,25 +808,66 @@ struct OverlayRenderer {
         }
     }
 
-    void RevealOverlay(const logic::OverlayLayout& L) {
-        if (!panelHwnd || !chromeHwnd) return;
+    static bool IsWindowBuriedBelow(HWND target, HWND other) {
+        if (!target || !other || target == other) return false;
+        for (HWND cur = GetWindow(target, GW_HWNDPREV); cur; cur = GetWindow(cur, GW_HWNDPREV)) {
+            if (cur == other) return true;
+        }
+        return false;
+    }
+
+    bool EnsureOverlayTopmost(const logic::OverlayLayout& L, HWND fgRef, bool show, bool placed) {
+        if (!panelHwnd || !chromeHwnd) return false;
+        UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0u) | (placed ? (SWP_NOSIZE | SWP_NOMOVE) : 0u);
+        SetWindowPos(panelHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags);
+        SetWindowPos(chromeHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags | SWP_NOOWNERZORDER);
+
+        auto stillCompromised = [&]() {
+            bool panelTm = (GetWindowLongW(panelHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            bool chromeTm = (GetWindowLongW(chromeHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            if (!panelTm || !chromeTm) return true;
+            if (IsWindowBuriedBelow(chromeHwnd, panelHwnd)) return true;
+            HWND checkRef = fgRef ? fgRef : GetForegroundWindow();
+            if (checkRef && checkRef != panelHwnd && checkRef != chromeHwnd && IsWindowBuriedBelow(panelHwnd, checkRef)) {
+                return true;
+            }
+            HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (tray && IsWindowVisible(tray) && IsWindowBuriedBelow(panelHwnd, tray)) {
+                return true;
+            }
+            return false;
+        };
+
+        if (stillCompromised()) {
+            SetWindowPos(panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(panelHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags);
+            SetWindowPos(chromeHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags | SWP_NOOWNERZORDER);
+        }
+        return !stillCompromised();
+    }
+
+    bool RevealOverlay(const logic::OverlayLayout& L, HWND fgRef = nullptr) {
+        if (!panelHwnd || !chromeHwnd) return false;
         EnsurePanelRegion(L);
         bool placed = panelHasBounds && panelAppliedX == L.panelX && panelAppliedY == L.panelY &&
                       panelAppliedW == L.panelW && panelAppliedH == L.panelH;
-        UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (placed ? (SWP_NOSIZE | SWP_NOMOVE) : 0u);
-        HDWP hdwp = BeginDeferWindowPos(2);
-        if (hdwp) {
-            hdwp = DeferWindowPos(hdwp, chromeHwnd, nullptr, L.panelX, L.panelY, L.panelW, L.panelH, flags);
-            if (hdwp) hdwp = DeferWindowPos(hdwp, panelHwnd, chromeHwnd, L.panelX, L.panelY, L.panelW, L.panelH, flags);
-            if (!hdwp || !EndDeferWindowPos(hdwp)) hdwp = nullptr;
-        }
-        if (!hdwp) {
-            SetWindowPos(chromeHwnd, nullptr, L.panelX, L.panelY, L.panelW, L.panelH, flags);
-            SetWindowPos(panelHwnd, chromeHwnd, L.panelX, L.panelY, L.panelW, L.panelH, flags);
-        }
+        bool ok = EnsureOverlayTopmost(L, fgRef, true, placed);
         panelAppliedX = L.panelX; panelAppliedY = L.panelY;
         panelAppliedW = L.panelW; panelAppliedH = L.panelH;
         panelHasBounds = true;
+        return ok;
+    }
+
+    void ReassertTopmostIfBuried(const logic::OverlayLayout& L, HWND fgRef) {
+        if (!panelHwnd || !chromeHwnd || !IsWindowVisible(panelHwnd)) return;
+        bool panelTm = (GetWindowLongW(panelHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        bool chromeTm = (GetWindowLongW(chromeHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        HWND checkRef = fgRef ? fgRef : GetForegroundWindow();
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        bool buried = !panelTm || !chromeTm || IsWindowBuriedBelow(chromeHwnd, panelHwnd) ||
+                      (checkRef && checkRef != panelHwnd && checkRef != chromeHwnd && IsWindowBuriedBelow(panelHwnd, checkRef)) ||
+                      (tray && IsWindowVisible(tray) && IsWindowBuriedBelow(panelHwnd, tray));
+        if (buried) EnsureOverlayTopmost(L, fgRef, false, true);
     }
 
     void HideOverlay(HWND msgHwnd, std::vector<AppEntry>* apps, bool asyncThumbs) {
