@@ -246,6 +246,26 @@ inline int RunSelfTests() {
                 Check(g_observedForeground.hwnd == RepresentativeOf(b),
                       "verifyLiveForeground dropped rapid A -> B -> C switch");
             }
+
+            // 8. Duplicate foreground event after long dwell must not reset ghost dwell timer
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            HandleForegroundEvent(a, 1000, 1000, false);
+            HandleForegroundEvent(b, 2000, 2000, false);
+            HandleForegroundEvent(b, 7000, 7000, false);
+            HandleForegroundEvent(a, 7100, 7100, false);
+            bool bRetained = std::any_of(g_mru.begin(), g_mru.end(), [&](const ForegroundWindow& fw) {
+                return fw.hwnd == RepresentativeOf(b);
+            });
+            Check(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(b) &&
+                  g_observedForeground.hwnd == RepresentativeOf(a) && bRetained,
+                  "duplicate foreground event reset ghost dwell timer");
+
+            // 9. IsHiddenOrToolForeground filters raw hidden/tool popups while allowing normal windows
+            Check(IsHiddenOrToolForeground(ownedHidden) && IsHiddenOrToolForeground(ownedTool),
+                  "IsHiddenOrToolForeground failed to reject hidden/tool popup");
+            Check(!IsHiddenOrToolForeground(a) && !IsHiddenOrToolForeground(b),
+                  "IsHiddenOrToolForeground rejected normal visible window");
         } catch (...) {
             DestroyWindow(ownedTool); DestroyWindow(ownedHidden);
             DestroyWindow(c); DestroyWindow(b); DestroyWindow(a);
@@ -453,6 +473,12 @@ inline int RunSelfTests() {
         std::wstring xml = BuildStartupTaskXml(exe, sid);
         Check(StartupTaskXmlMatches(xml, exe, sid), "generated startup XML did not match");
         Check(!StartupTaskXmlMatches(xml, L"C:\\Other\\AppHopper.exe", sid), "wrong exe matched");
+
+        std::wstring uiExe = L"C:\\Program Files\\AppHopper\\AppHopper.exe";
+        std::wstring uiXml = BuildStartupTaskXml(uiExe, sid, true);
+        Check(StartupTaskXmlMatches(uiXml, uiExe, sid, true), "generated UIAccess startup XML did not match");
+        Check(!StartupTaskXmlMatches(uiXml, L"C:\\Other\\AppHopper.exe", sid, true), "wrong UIAccess exe matched");
+        Check(!StartupTaskXmlMatches(uiXml, uiExe, sid, false), "UIAccess XML matched non-UIAccess mode");
     });
 
     RunTest("zero GDI/USER/handle leak across 30 overlay open-move-hide cycles", [] {

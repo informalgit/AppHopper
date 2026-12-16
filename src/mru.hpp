@@ -10,6 +10,7 @@ struct ForegroundWindow {
     DWORD pid = 0;
     std::wstring appId;
     uint32_t tick = 0;
+    uint32_t enteredTick = 0;
     bool fromPoll = false;
 };
 
@@ -52,7 +53,15 @@ inline ForegroundWindow CaptureForeground(HWND hwnd, uint32_t tick) {
     fw.pid = pid;
     fw.appId = std::move(appId);
     fw.tick = tick;
+    fw.enteredTick = tick;
     return fw;
+}
+
+inline bool IsHiddenOrToolForeground(HWND hwnd) {
+    if (!hwnd) return true;
+    LONG rawEx = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    bool rawToolOnly = (rawEx & WS_EX_TOOLWINDOW) != 0 && (rawEx & WS_EX_APPWINDOW) == 0;
+    return !IsWindowVisible(hwnd) || rawToolOnly;
 }
 
 inline bool SameForegroundWindow(const ForegroundWindow& a, const ForegroundWindow& b) {
@@ -97,7 +106,8 @@ inline void ObserveForeground(const ForegroundWindow& current) {
         return;
     }
     if (g_observedForeground.hwnd) {
-        int32_t dwellMs = static_cast<int32_t>(current.tick - g_observedForeground.tick);
+        uint32_t baseTick = g_observedForeground.enteredTick ? g_observedForeground.enteredTick : g_observedForeground.tick;
+        int32_t dwellMs = static_cast<int32_t>(current.tick - baseTick);
         bool returningToPrevious = !g_mru.empty() && SameForegroundWindow(current, g_mru[0]);
         bool ghostRoundTrip = returningToPrevious &&
             (dwellMs < static_cast<int32_t>(kGhostFocusRoundTripMs) ||
@@ -162,9 +172,7 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now,
         }
     }
     if (ignoreOwn && IsOwnWindow(hwnd)) return;
-    LONG rawEx = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    bool rawToolOnly = (rawEx & WS_EX_TOOLWINDOW) != 0 && (rawEx & WS_EX_APPWINDOW) == 0;
-    if (!IsWindowVisible(hwnd) || rawToolOnly) {
+    if (IsHiddenOrToolForeground(hwnd)) {
         if (verifyLiveForeground) {
             g_log.HealthLog("mru ignored hidden/tool foreground raw=" + FormatHexPtr(hwnd));
         }
@@ -197,7 +205,7 @@ inline void CALLBACK OnForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idO
 inline void ReconcileForeground(bool force = false) {
     if (g_exitRequested || g_session || g_committing) return;
     HWND raw = GetForegroundWindow();
-    if (!raw || IsOwnWindow(raw)) return;
+    if (!raw || IsOwnWindow(raw) || IsHiddenOrToolForeground(raw)) return;
     if (!force && raw == g_lastReconciledRawForeground && g_lastReconciledRepForeground != nullptr &&
         g_observedForeground.hwnd == g_lastReconciledRepForeground && !g_observedForeground.fromPoll) {
         return;
@@ -225,7 +233,7 @@ inline void InstallForegroundHook() {
     g_log.HealthLog(std::string("foreground hook installed=") + (g_foregroundHook ? "True" : "False") +
                     " error=" + std::to_string(err));
     HWND fg = GetForegroundWindow();
-    if (fg && !IsOwnWindow(fg)) SyncForegroundMru(NormalizeForeground(fg));
+    if (fg && !IsOwnWindow(fg) && !IsHiddenOrToolForeground(fg)) SyncForegroundMru(NormalizeForeground(fg));
 }
 
 inline void UninstallForegroundHook() {

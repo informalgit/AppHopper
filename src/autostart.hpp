@@ -38,10 +38,22 @@ inline std::wstring CurrentUserSidString() {
     return out;
 }
 
-inline std::wstring BuildStartupTaskXml(const std::wstring& exe, const std::wstring& sid) {
+inline std::wstring SystemRundll32Path() {
+    wchar_t sysDir[MAX_PATH]{};
+    UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return L"rundll32.exe";
+    return std::wstring(sysDir, len) + L"\\rundll32.exe";
+}
+
+inline std::wstring BuildUIAccessLauncherArgs(const std::wstring& exe) {
+    return L"shell32.dll,ShellExec_RunDLL " + FullPathOf(exe);
+}
+
+inline std::wstring BuildStartupTaskXml(const std::wstring& exe, const std::wstring& sid, bool uiAccess = false) {
     std::wstring full = FullPathOf(exe);
     std::wstring dir = DirectoryOf(full);
-    std::wstring eCmd = XmlEscape(full);
+    std::wstring eCmd = XmlEscape(uiAccess ? SystemRundll32Path() : full);
+    std::wstring eArgs = uiAccess ? (L"<Arguments>" + XmlEscape(BuildUIAccessLauncherArgs(full)) + L"</Arguments>") : L"";
     std::wstring eDir = XmlEscape(dir);
     std::wstring eSid = XmlEscape(sid);
     return L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
@@ -54,7 +66,7 @@ inline std::wstring BuildStartupTaskXml(const std::wstring& exe, const std::wstr
            L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
            L"<StartWhenAvailable>true</StartWhenAvailable><AllowStartOnDemand>true</AllowStartOnDemand>"
            L"<Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>"
-           L"<Actions Context=\"User\"><Exec><Command>" + eCmd + L"</Command>"
+           L"<Actions Context=\"User\"><Exec><Command>" + eCmd + L"</Command>" + eArgs +
            L"<WorkingDirectory>" + eDir + L"</WorkingDirectory></Exec></Actions></Task>";
 }
 
@@ -107,9 +119,15 @@ inline bool StartupSameUser(const std::wstring& account, const std::wstring& sid
     return eq;
 }
 
-inline bool StartupTaskXmlMatches(const std::wstring& xml, const std::wstring& exe, const std::wstring& sid) {
+inline bool StartupTaskXmlMatches(const std::wstring& xml, const std::wstring& exe, const std::wstring& sid, bool uiAccess = false) {
     std::wstring cmd = XmlUnescape(ExtractXmlTagText(xml, L"Exec", L"Command"));
-    if (!EqualsOrdinalIgnoreCase(FullPathOf(cmd), FullPathOf(exe))) return false;
+    if (uiAccess) {
+        if (!EqualsOrdinalIgnoreCase(FullPathOf(cmd), FullPathOf(SystemRundll32Path()))) return false;
+        std::wstring args = XmlUnescape(ExtractXmlTagText(xml, L"Exec", L"Arguments"));
+        if (!EqualsOrdinalIgnoreCase(args, BuildUIAccessLauncherArgs(exe))) return false;
+    } else {
+        if (!EqualsOrdinalIgnoreCase(FullPathOf(cmd), FullPathOf(exe))) return false;
+    }
     std::wstring pUser = XmlUnescape(ExtractXmlTagText(xml, L"Principal", L"UserId"));
     if (!StartupSameUser(pUser, sid)) return false;
     if (ExtractXmlTagText(xml, L"Principal", L"LogonType") != L"InteractiveToken") return false;
@@ -138,8 +156,8 @@ struct VariantEmpty {
 
 class StartupTask {
 public:
-    StartupTask(const std::wstring& name, const std::wstring& exe, const std::wstring& sid)
-        : name_(name), exe_(FullPathOf(exe)), sid_(sid) {}
+    StartupTask(const std::wstring& name, const std::wstring& exe, const std::wstring& sid, bool uiAccess = false)
+        : name_(name), exe_(FullPathOf(exe)), sid_(sid), uiAccess_(uiAccess) {}
 
     bool Connect() {
         HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
@@ -162,14 +180,14 @@ public:
         if (FAILED(task->get_Enabled(&enabled)) || enabled == VARIANT_FALSE) return false;
         BstrGuard bXml;
         if (FAILED(task->get_Xml(&bXml.b)) || !bXml.b) return false;
-        return StartupTaskXmlMatches(std::wstring(bXml.b, SysStringLen(bXml.b)), exe_, sid_);
+        return StartupTaskXmlMatches(std::wstring(bXml.b, SysStringLen(bXml.b)), exe_, sid_, uiAccess_);
     }
 
     HRESULT Set(bool add) {
         if (!folder_) return E_FAIL;
         BstrGuard bName(name_);
         if (add) {
-            BstrGuard bXml(BuildStartupTaskXml(exe_, sid_));
+            BstrGuard bXml(BuildStartupTaskXml(exe_, sid_, uiAccess_));
             VARIANT vUser{}, vPass{}, vSddl{};
             VariantInit(&vUser); VariantInit(&vPass); VariantInit(&vSddl);
             vUser.vt = VT_BSTR; vUser.bstrVal = SysAllocString(sid_.c_str());
@@ -191,6 +209,7 @@ public:
 
 private:
     std::wstring name_, exe_, sid_;
+    bool uiAccess_ = false;
     ComPtr<ITaskService> service_;
     ComPtr<ITaskFolder> folder_;
 };
@@ -198,7 +217,7 @@ private:
 inline bool StartupEnabled() {
     std::wstring sid = CurrentUserSidString();
     if (sid.empty()) return false;
-    StartupTask task(L"AppHopper-" + sid, ExecutablePath(), sid);
+    StartupTask task(L"AppHopper-" + sid, ExecutablePath(), sid, QueryProcessUIAccess());
     if (!task.Connect()) return false;
     return task.Enabled();
 }
@@ -206,7 +225,7 @@ inline bool StartupEnabled() {
 inline HRESULT SetStartup(bool add) {
     std::wstring sid = CurrentUserSidString();
     if (sid.empty()) return E_FAIL;
-    StartupTask task(L"AppHopper-" + sid, ExecutablePath(), sid);
+    StartupTask task(L"AppHopper-" + sid, ExecutablePath(), sid, QueryProcessUIAccess());
     if (!task.Connect()) return E_FAIL;
     HRESULT hr = task.Set(add);
     if (SUCCEEDED(hr)) {

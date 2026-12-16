@@ -40,9 +40,13 @@ if ($Uninstall) {
     Stop-RunningAppHopper
     try {
         $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        if ($t -and ($t.Actions.Execute -eq $InstalledExe)) {
-            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-            Write-Host "[OK] Removed logon task \$TaskName"
+        if ($t) {
+            $execMatch = ($t.Actions.Execute -eq $InstalledExe)
+            $argMatch = ($t.Actions.Arguments -and ($t.Actions.Arguments -ilike "*$InstalledExe*"))
+            if ($execMatch -or $argMatch) {
+                Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+                Write-Host "[OK] Removed logon task \$TaskName"
+            }
         }
     } catch {}
     if (Test-Path $InstallDir) {
@@ -152,13 +156,15 @@ try {
     Write-Host "[OK] Installed $InstalledExe"
 
     if (-not $NoAutostart) {
+        $Rundll32 = Join-Path ([Environment]::SystemDirectory) 'rundll32.exe'
+        $LauncherArgs = "shell32.dll,ShellExec_RunDLL $InstalledExe"
         $xml = @"
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Start AppHopper when this user signs in.</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>$UserSid</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="User"><UserId>$UserSid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
-  <Actions Context="User"><Exec><Command>$InstalledExe</Command><WorkingDirectory>$InstallDir</WorkingDirectory></Exec></Actions>
+  <Actions Context="User"><Exec><Command>$([Security.SecurityElement]::Escape($Rundll32))</Command><Arguments>$([Security.SecurityElement]::Escape($LauncherArgs))</Arguments><WorkingDirectory>$([Security.SecurityElement]::Escape($InstallDir))</WorkingDirectory></Exec></Actions>
 </Task>
 "@
         Register-ScheduledTask -TaskName $TaskName -Xml $xml -Force | Out-Null
@@ -169,14 +175,15 @@ try {
         if (-not $NoAutostart) {
             Start-ScheduledTask -TaskName $TaskName
         } else {
-            Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-                CommandLine = "`"$InstalledExe`""
-                CurrentDirectory = $InstallDir
-            } | Out-Null
+            Start-Process -FilePath $InstalledExe -WorkingDirectory $InstallDir
         }
-        Start-Sleep -Milliseconds 700
-        $running = Get-Process -Name 'AppHopper' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $InstalledExe }
+        $running = $null
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 150
+            $running = Get-Process -Name 'AppHopper' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -eq $InstalledExe } | Select-Object -First 1
+            if ($running) { break }
+        }
         if (-not $running) {
             throw "AppHopper did not stay running after UIAccess launch; verify cert trust in LocalMachine\Root & TrustedPublisher."
         }
