@@ -86,11 +86,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     apphopper::g_renderer.CreateOverlayWindows(hInst);
     apphopper::g_icons.Init(apphopper::g_app.msgHwnd);
 
-    apphopper::g_hooks.probeTag = static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId());
+    apphopper::g_hooks.probeTag.store(static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId()), std::memory_order_release);
     apphopper::InstallKeyboardHook("startup");
     apphopper::InstallForegroundHook();
     apphopper::InstallWindowEventHooks();
-    apphopper::g_log.HealthLog("startup hooks installed at " + std::to_string(apphopper::QpcToMs(apphopper::QpcNow() - entryQpc)) + "ms");
+    apphopper::g_log.HealthLog("startup hooks installed at " +
+                               std::to_string(apphopper::QpcToMs(apphopper::QpcNow() - entryQpc)) +
+                               "ms uiAccess=" + (apphopper::QueryProcessUIAccess() ? "True" : "False") +
+                               " band=" + std::to_string(apphopper::QueryWindowBand(apphopper::g_renderer.panelHwnd)) +
+                               " hookTid=" + std::to_string(apphopper::g_hooks.threadId));
 
     apphopper::g_app.trayIcon = apphopper::MakeTrayIcon();
     NOTIFYICONDATAW& nid = apphopper::g_app.nid;
@@ -118,6 +122,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     apphopper::UninstallWindowEventHooks();
     apphopper::UninstallForegroundHook();
+    apphopper::UninstallKeyboardHook();
+    apphopper::StopHookThread();
     if (apphopper::g_app.wtsRegistered) WTSUnRegisterSessionNotification(apphopper::g_app.msgHwnd);
     apphopper::g_log.HealthLog("stopped");
     apphopper::EndSession();

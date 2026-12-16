@@ -40,6 +40,7 @@
 #include <dwrite_1.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -60,9 +61,10 @@ inline std::wstring FormatTrayTooltip(const wchar_t* version) {
     return std::wstring(L"AppHopper ") + (version ? version : L"") + L" - Alt+Tab across windows";
 }
 inline constexpr const wchar_t* kSettingsKey = L"Software\\AppHopper";
-inline constexpr int kDefaultPopupDelayMs = 80;
+inline constexpr int kDefaultPopupDelayMs = 0;
 inline constexpr int kMaxPopupDelayMs = 1000;
 inline constexpr ULONG_PTR kReplayInputTag = 0x41504852u;
+inline constexpr WORD kMenuMaskVk = 0xE8; // Unassigned VK used to mask bare-Alt SC_KEYMENU
 
 inline constexpr UINT WM_APP_START = WM_APP + 1;
 inline constexpr UINT WM_APP_NEXT = WM_APP + 2;
@@ -547,6 +549,25 @@ inline std::wstring LocalHealthLogPath() {
         CoTaskMemFree(localAppData);
     }
     return path;
+}
+
+inline bool QueryProcessUIAccess() {
+    HandleGuard token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.h)) return false;
+    DWORD uiAccess = 0, len = 0;
+    if (!GetTokenInformation(token.h, TokenUIAccess, &uiAccess, sizeof(uiAccess), &len)) return false;
+    return uiAccess != 0;
+}
+
+inline DWORD QueryWindowBand(HWND hwnd) {
+    if (!hwnd) return 0;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return 0;
+    using PFN_GetWindowBand = BOOL(WINAPI*)(HWND, PDWORD);
+    auto fn = reinterpret_cast<PFN_GetWindowBand>(GetProcAddress(u32, "GetWindowBand"));
+    if (!fn) return 0;
+    DWORD band = 0;
+    return fn(hwnd, &band) ? band : 0;
 }
 
 } // namespace apphopper

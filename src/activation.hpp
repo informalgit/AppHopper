@@ -57,6 +57,26 @@ inline DWORD InputQueueThread(HWND foreground) {
     return queue ? GetWindowThreadProcessId(queue, nullptr) : 0;
 }
 
+inline bool IsExplorerExePath(const std::wstring& exePath) {
+    return !exePath.empty() && EqualsOrdinalIgnoreCase(FileNameOf(exePath), L"explorer.exe");
+}
+
+inline bool IsExplorerProcessWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    if (IsShellDesktopOrTaskbar(hwnd)) return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return false;
+    return IsExplorerExePath(ExePathOfPidCached(pid, false));
+}
+
+inline const char* ThreadAttachBypassReason(HWND hwnd) {
+    if (!hwnd) return nullptr;
+    if (IsHungAppWindow(hwnd) != FALSE) return "hung";
+    if (IsExplorerProcessWindow(hwnd)) return "explorer.exe";
+    return nullptr;
+}
+
 inline bool IsProtectedShellSurface(HWND hwnd) {
     if (!hwnd) return false;
     if (ClassNameOf(hwnd) != kClassCoreWindow) return false;
@@ -119,14 +139,14 @@ struct ActivationState {
     HWND lastResolvedSource = nullptr;
     std::string lastFocusPath = "?";
 
-    bool deferredPending = false;
+    std::atomic<bool> deferredPending{false};
     LONG deferredGeneration = 0;
-    uint32_t deferredLastReleaseTime = 0;
-    uint32_t handoffLastReleaseTime = 0;
-    bool handoffInterveningInput = false;
-    bool enabled = true;
-    bool pendingStart = false;
-    bool pendingReverse = false;
+    std::atomic<uint32_t> deferredLastReleaseTime{0};
+    std::atomic<uint32_t> handoffLastReleaseTime{0};
+    std::atomic<bool> handoffInterveningInput{false};
+    std::atomic<bool> enabled{true};
+    std::atomic<bool> pendingStart{false};
+    std::atomic<bool> pendingReverse{false};
 };
 
 inline ActivationState g_act;
@@ -212,13 +232,20 @@ inline bool ClaimForegroundForHandoff(HWND panelHwnd) {
     BOOL requested = SetForegroundWindow(panelHwnd);
     bool claimed = (GetForegroundWindow() == panelHwnd);
     if (!claimed) {
-        DWORD current = GetCurrentThreadId();
-        DWORD source = InputQueueThread(GetForegroundWindow());
-        bool attached = (source != 0 && source != current && AttachThreadInput(current, source, TRUE));
-        if (attached) {
-            requested = SetForegroundWindow(panelHwnd);
-            claimed = (GetForegroundWindow() == panelHwnd);
-            AttachThreadInput(current, source, FALSE);
+        HWND sourceHwnd = GetForegroundWindow();
+        const char* bypass = ThreadAttachBypassReason(sourceHwnd);
+        if (bypass) {
+            g_log.HealthLog(std::string("activation-trace panel claim bypassing AttachThreadInput reason=") + bypass);
+            g_log.Log(std::string("  attach skipped (panel claim: ") + bypass + ")");
+        } else {
+            DWORD current = GetCurrentThreadId();
+            DWORD source = InputQueueThread(sourceHwnd);
+            bool attached = (source != 0 && source != current && AttachThreadInput(current, source, TRUE));
+            if (attached) {
+                requested = SetForegroundWindow(panelHwnd);
+                claimed = (GetForegroundWindow() == panelHwnd);
+                AttachThreadInput(current, source, FALSE);
+            }
         }
     }
     bool staked = false;
@@ -248,8 +275,8 @@ inline bool ForceForeground(HWND hwnd) {
 
     if (IsIconic(hwnd)) {
         ShowWindowAsync(hwnd, SW_RESTORE);
-        for (int waited = 0; waited < 250 && IsIconic(hwnd); waited += 10) {
-            Sleep(10);
+        for (int waited = 0; waited < 40 && IsIconic(hwnd); waited += 2) {
+            Sleep(2);
             PumpMessagesOnce();
         }
         g_log.Log("  activation restore waited=" + std::to_string(QpcToMs(QpcNow() - t0)) +
@@ -280,17 +307,59 @@ inline bool ForceForeground(HWND hwnd) {
     }
 
     g_act.lastActivationFocus = focus;
-    bool joined = (fgThread != 0 && fgThread != myThread);
-    if (joined && !AttachThreadInput(myThread, fgThread, TRUE)) {
+    g_act.skippedFrameFocus = true;
+    g_act.lastFocusPath = "direct-sfw";
+    BringWindowToTop(hwnd);
+    BOOL directReq = SetForegroundWindow(hwnd);
+    if (ForegroundIs(hwnd)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "activation-trace first request=%s sourceJoined=False queue=0x%lX",
+                      directReq ? "True" : "False", static_cast<unsigned long>(fgThread));
+        g_log.HealthLog(buf);
+        g_act.lastPostFocus = "not-read";
+        g_log.Log("  force-fg " + FormatHexPtr(hwnd) + " ok direct after " + std::to_string(QpcToMs(QpcNow() - t0)) + "ms");
+        return true;
+    }
+    if (StakeInputClaim()) {
+        BringWindowToTop(hwnd);
+        BOOL stakeReq = SetForegroundWindow(hwnd);
+        if (ForegroundIs(hwnd)) {
+            g_act.lastFocusPath = "direct-stake";
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "activation-trace first request=%s sourceJoined=False queue=0x%lX",
+                          stakeReq ? "True" : "False", static_cast<unsigned long>(fgThread));
+            g_log.HealthLog(buf);
+            g_act.lastPostFocus = "not-read";
+            g_log.Log("  force-fg " + FormatHexPtr(hwnd) + " ok stake after " + std::to_string(QpcToMs(QpcNow() - t0)) + "ms");
+            return true;
+        }
+    }
+
+    const char* sourceBypass = ThreadAttachBypassReason(source);
+    bool joined = (!sourceBypass && fgThread != 0 && fgThread != myThread);
+    if (sourceBypass) {
+        g_log.HealthLog(std::string("activation-trace source bypassing AttachThreadInput reason=") + sourceBypass);
+        g_log.Log(std::string("  attach skipped (source: ") + sourceBypass + ")");
+        StakeInputClaim();
+    } else if (joined && !AttachThreadInput(myThread, fgThread, TRUE)) {
         joined = false;
         DWORD attachErr = GetLastError();
         g_log.HealthLog("activation-trace source attach failed error=" + std::to_string(attachErr));
         g_log.Log("  activation attach failed err=" + std::to_string(attachErr));
         if (attachErr == ERROR_ACCESS_DENIED && DismissProtectedSource(source, fgThread)) {
             g_act.lastResolvedSource = source;
-            joined = (fgThread != 0 && fgThread != myThread && AttachThreadInput(myThread, fgThread, TRUE));
-            g_log.HealthLog("activation-trace shell source dismissed source=" + FormatHexPtr(source) +
-                            " joined=" + (joined ? "True" : "False"));
+            const char* resolvedBypass = ThreadAttachBypassReason(source);
+            if (resolvedBypass) {
+                joined = false;
+                g_log.HealthLog("activation-trace shell source dismissed source=" + FormatHexPtr(source) +
+                                " joined=False skipped=" + resolvedBypass);
+                g_log.Log(std::string("  attach skipped (dismissed source: ") + resolvedBypass + ")");
+                StakeInputClaim();
+            } else {
+                joined = (fgThread != 0 && fgThread != myThread && AttachThreadInput(myThread, fgThread, TRUE));
+                g_log.HealthLog("activation-trace shell source dismissed source=" + FormatHexPtr(source) +
+                                " joined=" + (joined ? "True" : "False"));
+            }
         }
     }
     g_act.skippedFrameFocus = true;
@@ -324,17 +393,23 @@ inline bool ForceForeground(HWND hwnd) {
 
     DWORD targetQueue = targetThread ? InputQueueThread(hwnd) : 0;
     if (!ForegroundIs(hwnd) && targetQueue != 0 && targetQueue != myThread) {
-        bool targetJoined = AttachThreadInput(myThread, targetQueue, TRUE) != FALSE;
-        if (!targetJoined) {
-            DWORD err = GetLastError();
-            g_log.HealthLog("activation-trace target attach failed error=" + std::to_string(err));
-            g_log.Log("  activation target attach failed err=" + std::to_string(err));
+        const char* targetBypass = ThreadAttachBypassReason(hwnd);
+        if (targetBypass) {
+            g_log.HealthLog(std::string("activation-trace target bypassing AttachThreadInput reason=") + targetBypass);
+            g_log.Log(std::string("  attach skipped (target: ") + targetBypass + ")");
+        } else {
+            bool targetJoined = AttachThreadInput(myThread, targetQueue, TRUE) != FALSE;
+            if (!targetJoined) {
+                DWORD err = GetLastError();
+                g_log.HealthLog("activation-trace target attach failed error=" + std::to_string(err));
+                g_log.Log("  activation target attach failed err=" + std::to_string(err));
+            }
+            g_act.lastFocusPath = "target-attach-retry";
+            g_log.Log("  switch refused without joining the target queue; retrying joined");
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if (targetJoined) AttachThreadInput(myThread, targetQueue, FALSE);
         }
-        g_act.lastFocusPath = "target-attach-retry";
-        g_log.Log("  switch refused without joining the target queue; retrying joined");
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
-        if (targetJoined) AttachThreadInput(myThread, targetQueue, FALSE);
     }
 
     int64_t elapsedMs = QpcToMs(QpcNow() - t0);
@@ -420,8 +495,7 @@ inline bool DeferredIdentity(HWND hwnd, DWORD& pid, DWORD& tid, uint64_t& starte
 }
 
 inline void CancelDeferredActivation() {
-    if (!g_act.deferredPending) return;
-    g_act.deferredPending = false;
+    if (!g_act.deferredPending.exchange(false)) return;
     InterlockedIncrement(&g_act.deferredGeneration);
 }
 

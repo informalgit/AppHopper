@@ -27,9 +27,9 @@ inline HWND g_lastReconciledRawForeground = nullptr;
 inline HWND g_lastReconciledRepForeground = nullptr;
 
 // Shared session flags declared here and owned by app state
-inline bool g_session = false;
-inline bool g_committing = false;
-inline bool g_exitRequested = false;
+inline std::atomic<bool> g_session{false};
+inline std::atomic<bool> g_committing{false};
+inline std::atomic<bool> g_exitRequested{false};
 
 inline bool IsOwnWindow(HWND hwnd) {
     if (!hwnd) return false;

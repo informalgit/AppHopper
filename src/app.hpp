@@ -142,7 +142,6 @@ inline void EndSession(bool keepMouseHook = false, bool asyncThumbs = false) {
     if (!keepMouseHook && !g_hooks.swallowMouseUp) UninstallMouseHook();
     g_renderer.HideOverlay(g_app.msgHwnd, &g_app.apps, asyncThumbs);
     g_app.apps.clear();
-    g_hooks.apps = &g_app.apps;
     g_app.sessionForeground = nullptr;
     g_app.sessionForegroundExe.clear();
     if (asyncThumbs) g_renderer.TrimGraphics();
@@ -190,9 +189,10 @@ inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tS
     }
     int64_t tReveal = QpcNow();
 
-    g_hooks.pageStart = g_app.pageStart;
-    g_hooks.layout = g_app.layout;
-    g_hooks.apps = &g_app.apps;
+    RECT panelRc{g_app.layout.panelX, g_app.layout.panelY,
+                 g_app.layout.panelX + g_app.layout.panelW,
+                 g_app.layout.panelY + g_app.layout.panelH};
+    UpdateHitTestSnapshot(panelRc, g_app.pageStart, g_app.layout, g_hooks.sessionSeq.load(std::memory_order_acquire));
     InstallMouseHook();
     if (g_app.msgHwnd) SetTimer(g_app.msgHwnd, kTimerLiveRefresh, 120, nullptr);
     g_app.overlayRevealed = true;
@@ -232,7 +232,7 @@ inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tS
 
 inline void StartSession(bool reverse) {
     int64_t tStart = QpcNow();
-    uint32_t perfQueue = CurrentTick() - g_hooks.hookEventTime;
+    uint32_t perfQueue = CurrentTick() - g_hooks.hookEventTime.load(std::memory_order_acquire);
     HWND fgRaw = GetForegroundWindow();
     if (!fgRaw) { g_log.Log("start aborted: no foreground window"); return; }
     std::wstring fgExe = WindowExeCore(fgRaw);
@@ -249,7 +249,7 @@ inline void StartSession(bool reverse) {
         if (fgExe.empty()) return;
     }
     bool foregroundWasObserved = SyncForegroundMru(fg);
-    g_hooks.pendingCommitKey.clear();
+    g_hooks.sessionSeq.fetch_add(1, std::memory_order_acq_rel);
     CancelDeferredActivation();
 
     RECT work{};
@@ -312,7 +312,10 @@ inline void MoveIndex(int delta) {
         ShowSessionOverlay();
     } else if (ps != g_app.pageStart) {
         g_app.pageStart = ps;
-        g_hooks.pageStart = ps;
+        RECT panelRc{g_app.layout.panelX, g_app.layout.panelY,
+                     g_app.layout.panelX + g_app.layout.panelW,
+                     g_app.layout.panelY + g_app.layout.panelH};
+        UpdateHitTestSnapshot(panelRc, g_app.pageStart, g_app.layout, g_hooks.sessionSeq.load(std::memory_order_acquire));
         g_renderer.RegisterThumbnails(g_app.apps, g_app.layout, g_app.pageStart);
         g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
                                         g_app.sessionLight, g_app.sessionAccent);
@@ -398,13 +401,18 @@ inline void Commit() {
                     " index=" + std::to_string(g_app.index) + " count=" + std::to_string(g_app.apps.size()));
 
     int64_t tCommit0 = QpcNow();
+    bool wasRevealed = g_app.overlayRevealed;
+    g_renderer.HideOverlay(g_app.msgHwnd, &g_app.apps, true);
+    int64_t tHideEnd = QpcNow();
+    int64_t hideTicks = tHideEnd - tCommit0;
+
     bool singleHop = true;
     int64_t claimTicks = 0;
     bool ok = ForceForeground(target);
     bool deferred = g_act.lastActivationDeferred;
 
     if (!ok && !deferred && !g_act.shellActivationRequested &&
-        g_app.overlayRevealed && g_renderer.panelHwnd && IsWindowVisible(g_renderer.panelHwnd)) {
+        wasRevealed && g_renderer.panelHwnd && IsWindow(g_renderer.panelHwnd)) {
         singleHop = false;
         int64_t tClaim0 = QpcNow();
         SyncInputSource(sourceForDeferred);
@@ -412,6 +420,7 @@ inline void Commit() {
         claimTicks = QpcNow() - tClaim0;
         ok = ForceForeground(target);
         deferred = g_act.lastActivationDeferred;
+        g_renderer.HideOverlay(g_app.msgHwnd, &g_app.apps, true);
     }
     if (!ok && !deferred && !g_act.shellActivationRequested && IsWindow(entryTarget)) {
         HWND retryTarget = ResolveActivationTarget(entryTarget);
@@ -423,9 +432,6 @@ inline void Commit() {
     }
 
     int64_t tSwitchEnd = QpcNow();
-    g_renderer.HideOverlay(g_app.msgHwnd, &g_app.apps, true);
-    int64_t tHideEnd = QpcNow();
-
     if (!ok && !deferred) ok = ForegroundIs(target);
     if (!ok && !deferred && !g_act.shellWakeAppId.empty()) {
         HWND landed = nullptr;
@@ -437,7 +443,7 @@ inline void Commit() {
     if (!ok && !deferred && !g_act.shellActivationRequested) ok = WaitForForegroundLanding(target);
     int64_t tLandEnd = QpcNow();
 
-    bool keepMouseHook = deferred && inputBeforeKnown && g_hooks.mouseHook != nullptr;
+    bool keepMouseHook = deferred && inputBeforeKnown && g_hooks.mouseHook.load(std::memory_order_acquire) != nullptr;
     EndSession(keepMouseHook, true);
 
     if (deferred) {
@@ -457,9 +463,8 @@ inline void Commit() {
         armWatermark = true;
     }
 
-    int64_t switchTicks = (tSwitchEnd - tCommit0) - claimTicks;
-    int64_t hideTicks = tHideEnd - tSwitchEnd;
-    int64_t landTicks = tLandEnd - tHideEnd;
+    int64_t switchTicks = (tSwitchEnd - tHideEnd) - claimTicks;
+    int64_t landTicks = tLandEnd - tSwitchEnd;
     int64_t totalTicks = tLandEnd - tCommit0;
     char buf[384];
     std::snprintf(buf, sizeof(buf),
@@ -526,11 +531,10 @@ inline void RefreshEntries() {
     g_app.pageStart = logic::PageStartFor(g_app.index, static_cast<int>(g_app.apps.size()), g_app.layout.pageSize);
     bool alreadyVisible = g_renderer.panelHwnd && IsWindowVisible(g_renderer.panelHwnd);
     g_renderer.PreparePanel(g_app.layout, g_app.sessionLight, !alreadyVisible);
-    g_hooks.pageStart = g_app.pageStart;
-    g_hooks.layout = g_app.layout;
-    g_hooks.panelRect = RECT{g_app.layout.panelX, g_app.layout.panelY,
-                             g_app.layout.panelX + g_app.layout.panelW,
-                             g_app.layout.panelY + g_app.layout.panelH};
+    RECT panelRc{g_app.layout.panelX, g_app.layout.panelY,
+                 g_app.layout.panelX + g_app.layout.panelW,
+                 g_app.layout.panelY + g_app.layout.panelH};
+    UpdateHitTestSnapshot(panelRc, g_app.pageStart, g_app.layout, g_hooks.sessionSeq.load(std::memory_order_acquire));
     g_renderer.RegisterThumbnails(g_app.apps, g_app.layout, g_app.pageStart);
     if (!g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
                                          g_app.sessionLight, g_app.sessionAccent)) {
@@ -565,10 +569,8 @@ inline void PerformExit() {
         Shell_NotifyIconW(NIM_DELETE, &g_app.nid);
         g_app.trayAdded = false;
     }
-    if (g_hooks.kbHook) {
-        UnhookWindowsHookEx(g_hooks.kbHook);
-        g_hooks.kbHook = nullptr;
-    }
+    UninstallKeyboardHook();
+    StopHookThread();
     PostQuitMessage(0);
 }
 
@@ -610,7 +612,7 @@ inline void ShowTrayMenu() {
     }
 }
 
-inline void DispatchAppMsg(UINT msg, WPARAM wp) {
+inline void DispatchAppMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_APP_START: {
             bool rev = (wp != 0);
@@ -637,16 +639,9 @@ inline void DispatchAppMsg(UINT msg, WPARAM wp) {
             break;
         case WM_APP_COMMITAT: {
             if (!g_session) break;
+            uint32_t expectedSeq = g_hooks.sessionSeq.load(std::memory_order_acquire);
+            if (lp != 0 && static_cast<uint32_t>(lp) != expectedSeq) break;
             int wanted = static_cast<int>(wp);
-            std::string clickedKey = std::move(g_hooks.pendingCommitKey);
-            g_hooks.pendingCommitKey.clear();
-            if (!clickedKey.empty()) {
-                bool found = false;
-                for (int i = 0; i < static_cast<int>(g_app.apps.size()); i++) {
-                    if (g_app.apps[static_cast<size_t>(i)].key == clickedKey) { wanted = i; found = true; break; }
-                }
-                if (!found) break;
-            }
             if (wanted < 0 || wanted >= static_cast<int>(g_app.apps.size())) break;
             g_app.index = wanted;
             int commitPage = logic::PageStartFor(g_app.index, static_cast<int>(g_app.apps.size()), g_app.layout.pageSize);
@@ -667,7 +662,7 @@ inline void DispatchAppMsg(UINT msg, WPARAM wp) {
 
 inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg >= WM_APP_START && msg <= WM_APP_LAST) {
-        DispatchAppMsg(msg, wp);
+        DispatchAppMsg(msg, wp, lp);
         return 0;
     }
     if (g_app.taskbarCreatedMsg != 0 && msg == g_app.taskbarCreatedMsg) {
@@ -848,7 +843,7 @@ inline bool CreateMessageWindow(HINSTANCE hInst) {
     RegisterClassExW(&wc);
     g_app.msgHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kMsgClass, L"", WS_POPUP,
                                     0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
-    g_hooks.msgHwnd = g_app.msgHwnd;
+    g_hooks.msgHwnd.store(g_app.msgHwnd, std::memory_order_release);
     g_app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     if (g_app.msgHwnd && g_app.taskbarCreatedMsg != 0) {
         ChangeWindowMessageFilterEx(g_app.msgHwnd, g_app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);

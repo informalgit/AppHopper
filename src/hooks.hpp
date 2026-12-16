@@ -9,36 +9,51 @@ inline constexpr int kHookProbeTimeoutMs = 1500;
 inline constexpr int kHookProbeIntervalMs = 2000;
 inline constexpr int64_t kHookRecoveryKeysBlockMs = 2000;
 
-struct HookState {
-    HHOOK kbHook = nullptr;
-    HHOOK mouseHook = nullptr;
-    HWND msgHwnd = nullptr;
+inline constexpr UINT WM_HOOK_INSTALL_KB = WM_USER + 101;
+inline constexpr UINT WM_HOOK_UNINSTALL_KB = WM_USER + 102;
+inline constexpr UINT WM_HOOK_INSTALL_MOUSE = WM_USER + 103;
+inline constexpr UINT WM_HOOK_UNINSTALL_MOUSE = WM_USER + 104;
 
+struct HookState {
+    HANDLE threadHandle = nullptr;
+    DWORD threadId = 0;
+    HANDLE readyEvent = nullptr;
+    HANDLE cmdEvent = nullptr;
+    std::atomic<bool> cmdSuccess{false};
+
+    std::atomic<HHOOK> kbHook{nullptr};
+    std::atomic<HHOOK> mouseHook{nullptr};
+    std::atomic<HWND> msgHwnd{nullptr};
+
+    // Hook-thread-only keyboard/mouse tracking state
     bool tabHookDown = false;
     bool tabPassedDown = false;
+    bool altMenuMasked = false;
     uint32_t navKeysDownMask = 0;
-    uint32_t hookEventTime = 0;
+    bool swallowMouseUp = false;
+    uint32_t swallowMouseUpAt = 0;
 
-    ULONG_PTR probeTag = 0;
-    bool probeSeen = false;
+    std::atomic<uint32_t> hookEventTime{0};
+    std::atomic<ULONG_PTR> probeTag{0};
+    std::atomic<bool> probeSeen{false};
     int64_t probeSentAt = -1;
     int64_t nextProbeAt = 0;
     int64_t keysDownSince = 0;
     uint32_t lastCheckedInputTime = 0;
-    uint32_t lastProbeInputTime = 0;
+    std::atomic<uint32_t> lastProbeInputTime{0};
     std::string recoveryReason;
     bool awaitingVerification = false;
     bool desktopUnavailable = false;
     int generation = 0;
     int gestureGeneration = 0;
 
-    bool swallowMouseUp = false;
-    uint32_t swallowMouseUpAt = 0;
-    RECT panelRect{};
-    int pageStart = 0;
-    logic::OverlayLayout layout{};
-    const std::vector<AppEntry>* apps = nullptr;
-    std::string pendingCommitKey;
+    // Hit-test snapshot written by UI thread, read by hook thread under SRWLOCK
+    SRWLOCK hitLock = SRWLOCK_INIT;
+    RECT hitPanelRect{};
+    int hitPageStart = 0;
+    logic::OverlayLayout hitLayout{};
+    uint32_t hitSessionSeq = 0;
+    std::atomic<uint32_t> sessionSeq{0};
 
     int currentHealthIntervalMs = 2000;
 };
@@ -62,8 +77,18 @@ inline bool CtrlDown() {
            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
 }
 
-inline bool PostAppMsg(UINT msg, WPARAM wp = 0) {
-    return g_hooks.msgHwnd && IsWindow(g_hooks.msgHwnd) && PostMessageW(g_hooks.msgHwnd, msg, wp, 0) != FALSE;
+inline bool PostAppMsg(UINT msg, WPARAM wp = 0, LPARAM lp = 0) {
+    HWND hwnd = g_hooks.msgHwnd.load(std::memory_order_acquire);
+    return hwnd && IsWindow(hwnd) && PostMessageW(hwnd, msg, wp, lp) != FALSE;
+}
+
+inline void UpdateHitTestSnapshot(const RECT& panelRect, int pageStart, const logic::OverlayLayout& layout, uint32_t seq) {
+    AcquireSRWLockExclusive(&g_hooks.hitLock);
+    g_hooks.hitPanelRect = panelRect;
+    g_hooks.hitPageStart = pageStart;
+    g_hooks.hitLayout = layout;
+    g_hooks.hitSessionSeq = seq;
+    ReleaseSRWLockExclusive(&g_hooks.hitLock);
 }
 
 inline int DesiredHookHealthIntervalMs(bool hasPendingWork, uint32_t idleMs) {
@@ -74,9 +99,11 @@ inline int DesiredHookHealthIntervalMs(bool hasPendingWork, uint32_t idleMs) {
 }
 
 inline void UpdateHookHealthTimerInterval() {
-    if (!g_hooks.msgHwnd || !IsWindow(g_hooks.msgHwnd)) return;
+    HWND hwnd = g_hooks.msgHwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd)) return;
     bool pending = !g_hooks.recoveryReason.empty() || g_hooks.awaitingVerification ||
-                   g_hooks.probeSentAt >= 0 || g_hooks.desktopUnavailable || !g_hooks.kbHook;
+                   g_hooks.probeSentAt >= 0 || g_hooks.desktopUnavailable ||
+                   !g_hooks.kbHook.load(std::memory_order_acquire);
     uint32_t idleMs = 0;
     if (!pending) {
         LASTINPUTINFO li{sizeof(li), 0};
@@ -85,7 +112,7 @@ inline void UpdateHookHealthTimerInterval() {
     int desired = DesiredHookHealthIntervalMs(pending, idleMs);
     if (g_hooks.currentHealthIntervalMs != desired) {
         g_hooks.currentHealthIntervalMs = desired;
-        SetTimer(g_hooks.msgHwnd, kTimerHookHealth, static_cast<UINT>(desired), nullptr);
+        SetTimer(hwnd, kTimerHookHealth, static_cast<UINT>(desired), nullptr);
     }
 }
 
@@ -116,53 +143,189 @@ inline bool HookKeysDown() {
     return false;
 }
 
-inline int SlotAtPhysical(int px, int py) {
-    int lx = px - g_hooks.panelRect.left;
-    int ly = py - g_hooks.panelRect.top;
-    for (int slot = 0; slot < g_hooks.layout.pageSize; slot++) {
-        RECT t = logic::TileRect(g_hooks.layout, slot);
+inline int SlotAtPhysicalSnapshot(int px, int py, const RECT& panelRect, const logic::OverlayLayout& layout) {
+    int lx = px - panelRect.left;
+    int ly = py - panelRect.top;
+    for (int slot = 0; slot < layout.pageSize; slot++) {
+        RECT t = logic::TileRect(layout, slot);
         if (lx >= t.left && lx < t.right && ly >= t.top && ly < t.bottom) return slot;
     }
     return -1;
 }
 
+inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam);
 inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam);
 
+inline DWORD WINAPI HookThreadProc(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    if (g_hooks.readyEvent) SetEvent(g_hooks.readyEvent);
+
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.hwnd == nullptr) {
+            if (msg.message == WM_HOOK_INSTALL_KB) {
+                HHOOK replacement = SetWindowsHookExW(WH_KEYBOARD_LL, KbHookProc, GetModuleHandleW(nullptr), 0);
+                if (replacement) {
+                    HHOOK prev = g_hooks.kbHook.exchange(replacement, std::memory_order_acq_rel);
+                    if (prev && prev != replacement) UnhookWindowsHookEx(prev);
+                    g_hooks.tabHookDown = false;
+                    g_hooks.tabPassedDown = false;
+                    g_hooks.altMenuMasked = false;
+                    g_hooks.navKeysDownMask = 0;
+                    g_hooks.cmdSuccess.store(true, std::memory_order_release);
+                } else {
+                    g_hooks.cmdSuccess.store(false, std::memory_order_release);
+                }
+                if (g_hooks.cmdEvent) SetEvent(g_hooks.cmdEvent);
+                continue;
+            }
+            if (msg.message == WM_HOOK_UNINSTALL_KB) {
+                HHOOK prev = g_hooks.kbHook.exchange(nullptr, std::memory_order_acq_rel);
+                if (prev) UnhookWindowsHookEx(prev);
+                g_hooks.tabHookDown = false;
+                g_hooks.tabPassedDown = false;
+                g_hooks.altMenuMasked = false;
+                g_hooks.navKeysDownMask = 0;
+                g_hooks.cmdSuccess.store(true, std::memory_order_release);
+                if (g_hooks.cmdEvent) SetEvent(g_hooks.cmdEvent);
+                continue;
+            }
+            if (msg.message == WM_HOOK_INSTALL_MOUSE) {
+                if (!g_hooks.mouseHook.load(std::memory_order_acquire)) {
+                    HHOOK mh = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, GetModuleHandleW(nullptr), 0);
+                    g_hooks.mouseHook.store(mh, std::memory_order_release);
+                }
+                g_hooks.cmdSuccess.store(g_hooks.mouseHook.load(std::memory_order_acquire) != nullptr, std::memory_order_release);
+                if (g_hooks.cmdEvent) SetEvent(g_hooks.cmdEvent);
+                continue;
+            }
+            if (msg.message == WM_HOOK_UNINSTALL_MOUSE) {
+                g_hooks.swallowMouseUp = false;
+                HHOOK prev = g_hooks.mouseHook.exchange(nullptr, std::memory_order_acq_rel);
+                if (prev) UnhookWindowsHookEx(prev);
+                g_hooks.cmdSuccess.store(true, std::memory_order_release);
+                if (g_hooks.cmdEvent) SetEvent(g_hooks.cmdEvent);
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    g_hooks.swallowMouseUp = false;
+    if (HHOOK mh = g_hooks.mouseHook.exchange(nullptr, std::memory_order_acq_rel)) UnhookWindowsHookEx(mh);
+    if (HHOOK kh = g_hooks.kbHook.exchange(nullptr, std::memory_order_acq_rel)) UnhookWindowsHookEx(kh);
+    return 0;
+}
+
+inline bool StartHookThread() {
+    if (g_hooks.threadHandle) return true;
+    g_hooks.readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_hooks.cmdEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_hooks.readyEvent || !g_hooks.cmdEvent) return false;
+    g_hooks.threadHandle = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0, &g_hooks.threadId);
+    if (!g_hooks.threadHandle) {
+        CloseHandle(g_hooks.readyEvent); g_hooks.readyEvent = nullptr;
+        CloseHandle(g_hooks.cmdEvent); g_hooks.cmdEvent = nullptr;
+        return false;
+    }
+    WaitForSingleObject(g_hooks.readyEvent, 2000);
+    return true;
+}
+
+inline bool SendHookThreadCmd(UINT msg) {
+    if (!g_hooks.threadHandle && !StartHookThread()) return false;
+    if (GetCurrentThreadId() == g_hooks.threadId) return false;
+    ResetEvent(g_hooks.cmdEvent);
+    if (!PostThreadMessageW(g_hooks.threadId, msg, 0, 0)) return false;
+    WaitForSingleObject(g_hooks.cmdEvent, 2000);
+    return g_hooks.cmdSuccess.load(std::memory_order_acquire);
+}
+
+inline void StopHookThread() {
+    if (!g_hooks.threadHandle) return;
+    if (g_hooks.threadId != 0) PostThreadMessageW(g_hooks.threadId, WM_QUIT, 0, 0);
+    WaitForSingleObject(g_hooks.threadHandle, 2000);
+    CloseHandle(g_hooks.threadHandle); g_hooks.threadHandle = nullptr;
+    g_hooks.threadId = 0;
+    if (g_hooks.readyEvent) { CloseHandle(g_hooks.readyEvent); g_hooks.readyEvent = nullptr; }
+    if (g_hooks.cmdEvent) { CloseHandle(g_hooks.cmdEvent); g_hooks.cmdEvent = nullptr; }
+}
+
 inline void InstallMouseHook() {
-    g_hooks.panelRect = RECT{g_hooks.layout.panelX, g_hooks.layout.panelY,
-                             g_hooks.layout.panelX + g_hooks.layout.panelW,
-                             g_hooks.layout.panelY + g_hooks.layout.panelH};
-    if (!g_hooks.mouseHook) {
-        g_hooks.mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, GetModuleHandleW(nullptr), 0);
+    if (!g_hooks.mouseHook.load(std::memory_order_acquire)) {
+        SendHookThreadCmd(WM_HOOK_INSTALL_MOUSE);
     }
 }
 
 inline void UninstallMouseHook() {
-    g_hooks.swallowMouseUp = false;
-    if (g_hooks.mouseHook) {
-        UnhookWindowsHookEx(g_hooks.mouseHook);
-        g_hooks.mouseHook = nullptr;
+    if (GetCurrentThreadId() == g_hooks.threadId) {
+        g_hooks.swallowMouseUp = false;
+        if (HHOOK prev = g_hooks.mouseHook.exchange(nullptr, std::memory_order_acq_rel)) {
+            UnhookWindowsHookEx(prev);
+        }
+        return;
+    }
+    if (g_hooks.mouseHook.load(std::memory_order_acquire)) {
+        SendHookThreadCmd(WM_HOOK_UNINSTALL_MOUSE);
+    }
+}
+
+inline void UninstallKeyboardHook() {
+    if (g_hooks.kbHook.load(std::memory_order_acquire)) {
+        SendHookThreadCmd(WM_HOOK_UNINSTALL_KB);
+    }
+}
+
+inline bool IsAltVk(DWORD vkCode) {
+    return vkCode == VK_MENU || vkCode == VK_LMENU || vkCode == VK_RMENU;
+}
+
+inline bool UpdateAltMenuMaskOnKey(bool& masked, DWORD vkCode, bool up, bool altFlag) {
+    bool isAlt = IsAltVk(vkCode);
+    if ((isAlt && up) || (!altFlag && !isAlt)) {
+        masked = false;
+    }
+    return isAlt;
+}
+
+inline bool SendAltMenuMask() {
+    INPUT inputs[2] = {KeyInput(kMenuMaskVk, false), KeyInput(kMenuMaskVk, true)};
+    UINT sent = SendInput(2, inputs, sizeof(INPUT));
+    if (sent == 1) {
+        INPUT rel = KeyInput(kMenuMaskVk, true);
+        SendInput(1, &rel, sizeof(INPUT));
+    }
+    return sent == 2;
+}
+
+inline void EnsureAltMenuMasked(bool& masked, bool (*sendMaskFn)() = &SendAltMenuMask) {
+    if (!masked && sendMaskFn && sendMaskFn()) {
+        masked = true;
     }
 }
 
 inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode >= 0) {
         const auto* s = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        if (s->dwExtraInfo == g_hooks.probeTag) {
-            g_hooks.probeSeen = true;
-            g_hooks.lastProbeInputTime = s->time;
+        if (s->dwExtraInfo == g_hooks.probeTag.load(std::memory_order_acquire)) {
+            g_hooks.lastProbeInputTime.store(s->time, std::memory_order_release);
+            g_hooks.probeSeen.store(true, std::memory_order_release);
             return 1;
         }
         if (s->dwExtraInfo == kReplayInputTag) {
-            return CallNextHookEx(g_hooks.kbHook, nCode, wParam, lParam);
+            return CallNextHookEx(g_hooks.kbHook.load(std::memory_order_relaxed), nCode, wParam, lParam);
         }
         bool up = (s->flags & LLKHF_UP) != 0;
-        if (g_committing && !g_session && !g_act.deferredPending) {
-            if (up) g_act.handoffLastReleaseTime = s->time;
-            else g_act.handoffInterveningInput = true;
+        if (g_committing.load(std::memory_order_acquire) &&
+            !g_session.load(std::memory_order_acquire) &&
+            !g_act.deferredPending.load(std::memory_order_acquire)) {
+            if (up) g_act.handoffLastReleaseTime.store(s->time, std::memory_order_release);
+            else g_act.handoffInterveningInput.store(true, std::memory_order_release);
         }
-        if (g_act.deferredPending) {
-            if (up) g_act.deferredLastReleaseTime = s->time;
+        if (g_act.deferredPending.load(std::memory_order_acquire)) {
+            if (up) g_act.deferredLastReleaseTime.store(s->time, std::memory_order_release);
             else CancelDeferredActivation();
         }
         if (s->vkCode == VK_TAB && up) {
@@ -172,31 +335,37 @@ inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (consume) return 1;
         }
         bool altFlag = ((s->flags & LLKHF_ALTDOWN) != 0) || AltDown();
-        if (g_act.enabled && g_committing && s->vkCode == VK_TAB && !up &&
+        bool isAltKey = UpdateAltMenuMaskOnKey(g_hooks.altMenuMasked, s->vkCode, up, altFlag);
+        bool enabled = g_act.enabled.load(std::memory_order_acquire);
+        bool committing = g_committing.load(std::memory_order_acquire);
+        bool inSession = g_session.load(std::memory_order_acquire);
+        if (enabled && committing && s->vkCode == VK_TAB && !up &&
             logic::ShouldCaptureTab(altFlag, CtrlDown(), WinDown())) {
-            g_act.pendingStart = true;
-            g_act.pendingReverse = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-            g_hooks.hookEventTime = s->time;
+            g_act.pendingReverse.store((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, std::memory_order_release);
+            g_act.pendingStart.store(true, std::memory_order_release);
+            g_hooks.hookEventTime.store(s->time, std::memory_order_release);
             g_hooks.tabHookDown = true;
             g_hooks.tabPassedDown = false;
+            EnsureAltMenuMasked(g_hooks.altMenuMasked);
             return 1;
         }
-        if (g_act.enabled && !g_committing) {
+        if (enabled && !committing) {
             if (s->vkCode == VK_TAB && !up && logic::ShouldCaptureTab(altFlag, CtrlDown(), WinDown())) {
                 bool rev = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                bool posted = !g_session ? PostAppMsg(WM_APP_START, rev ? 1 : 0)
+                bool posted = !inSession ? PostAppMsg(WM_APP_START, rev ? 1 : 0)
                                          : PostAppMsg(rev ? WM_APP_PREV : WM_APP_NEXT);
                 if (posted) {
-                    if (!g_session) g_hooks.hookEventTime = s->time;
+                    if (!inSession) g_hooks.hookEventTime.store(s->time, std::memory_order_release);
                     g_hooks.tabHookDown = true;
+                    EnsureAltMenuMasked(g_hooks.altMenuMasked);
                     return 1;
                 }
             }
-            if (g_session && s->vkCode == VK_ESCAPE) {
+            if (inSession && s->vkCode == VK_ESCAPE) {
                 if (up) PostAppMsg(WM_APP_CANCEL);
                 return 1;
             }
-            if (g_session && s->vkCode >= VK_LEFT && s->vkCode <= VK_DOWN) {
+            if (inSession && s->vkCode >= VK_LEFT && s->vkCode <= VK_DOWN) {
                 uint32_t bit = 1u << (s->vkCode - VK_LEFT);
                 if (up) {
                     if ((g_hooks.navKeysDownMask & bit) != 0) {
@@ -213,30 +382,31 @@ inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             }
-            if (g_session && up &&
-                (s->vkCode == VK_MENU || s->vkCode == VK_LMENU || s->vkCode == VK_RMENU) &&
-                !AltDown()) {
+            if (inSession && up && isAltKey && !AltDown()) {
                 PostAppMsg(WM_APP_COMMIT);
             }
         }
         if (s->vkCode == VK_TAB && !up) g_hooks.tabPassedDown = true;
     }
-    return CallNextHookEx(g_hooks.kbHook, nCode, wParam, lParam);
+    return CallNextHookEx(g_hooks.kbHook.load(std::memory_order_relaxed), nCode, wParam, lParam);
 }
 
 inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode >= 0 && g_committing && !g_session && !g_act.deferredPending) {
+    if (nCode >= 0 && g_committing.load(std::memory_order_acquire) &&
+        !g_session.load(std::memory_order_acquire) &&
+        !g_act.deferredPending.load(std::memory_order_acquire)) {
         const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
         if (wParam == WM_LBUTTONUP || wParam == WM_RBUTTONUP || wParam == WM_MBUTTONUP || wParam == WM_XBUTTONUP) {
-            g_act.handoffLastReleaseTime = mouse->time;
+            g_act.handoffLastReleaseTime.store(mouse->time, std::memory_order_release);
         } else {
-            g_act.handoffInterveningInput = true;
+            g_act.handoffInterveningInput.store(true, std::memory_order_release);
         }
     }
-    if (nCode >= 0 && g_act.deferredPending && !g_session) {
+    if (nCode >= 0 && g_act.deferredPending.load(std::memory_order_acquire) &&
+        !g_session.load(std::memory_order_acquire)) {
         const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
         if (wParam == WM_LBUTTONUP || wParam == WM_RBUTTONUP || wParam == WM_MBUTTONUP || wParam == WM_XBUTTONUP) {
-            g_act.deferredLastReleaseTime = mouse->time;
+            g_act.deferredLastReleaseTime.store(mouse->time, std::memory_order_release);
         } else {
             CancelDeferredActivation();
         }
@@ -244,27 +414,41 @@ inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode >= 0 && g_hooks.swallowMouseUp) {
         if (wParam == WM_LBUTTONUP) {
             g_hooks.swallowMouseUp = false;
-            if (!g_session && !g_act.deferredPending) UninstallMouseHook();
+            if (!g_session.load(std::memory_order_acquire) && !g_act.deferredPending.load(std::memory_order_acquire)) {
+                UninstallMouseHook();
+            }
             return 1;
         }
         if (static_cast<int32_t>(CurrentTick() - g_hooks.swallowMouseUpAt) > 5000) {
             g_hooks.swallowMouseUp = false;
-            if (!g_session && !g_act.deferredPending) UninstallMouseHook();
+            if (!g_session.load(std::memory_order_acquire) && !g_act.deferredPending.load(std::memory_order_acquire)) {
+                UninstallMouseHook();
+            }
         }
     }
-    if (nCode >= 0 && g_session && g_act.enabled) {
+    if (nCode >= 0 && g_session.load(std::memory_order_acquire) && g_act.enabled.load(std::memory_order_acquire)) {
         const auto* s = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
         if (wParam == WM_LBUTTONDOWN) {
-            bool inside = s->pt.x >= g_hooks.panelRect.left && s->pt.x < g_hooks.panelRect.right &&
-                          s->pt.y >= g_hooks.panelRect.top && s->pt.y < g_hooks.panelRect.bottom;
+            RECT panelRect{};
+            int pageStart = 0;
+            logic::OverlayLayout layout{};
+            uint32_t seq = 0;
+            AcquireSRWLockShared(&g_hooks.hitLock);
+            panelRect = g_hooks.hitPanelRect;
+            pageStart = g_hooks.hitPageStart;
+            layout = g_hooks.hitLayout;
+            seq = g_hooks.hitSessionSeq;
+            ReleaseSRWLockShared(&g_hooks.hitLock);
+
+            bool inside = s->pt.x >= panelRect.left && s->pt.x < panelRect.right &&
+                          s->pt.y >= panelRect.top && s->pt.y < panelRect.bottom;
             if (inside) {
-                int slot = SlotAtPhysical(s->pt.x, s->pt.y);
+                int slot = SlotAtPhysicalSnapshot(s->pt.x, s->pt.y, panelRect, layout);
                 if (slot >= 0) {
                     g_hooks.swallowMouseUp = true;
                     g_hooks.swallowMouseUpAt = CurrentTick();
-                    size_t idx = static_cast<size_t>(g_hooks.pageStart + slot);
-                    g_hooks.pendingCommitKey = (g_hooks.apps && idx < g_hooks.apps->size()) ? (*g_hooks.apps)[idx].key : std::string{};
-                    PostAppMsg(WM_APP_COMMITAT, static_cast<WPARAM>(idx));
+                    size_t idx = static_cast<size_t>(pageStart + slot);
+                    PostAppMsg(WM_APP_COMMITAT, static_cast<WPARAM>(idx), static_cast<LPARAM>(seq));
                     return 1;
                 }
                 return 0;
@@ -284,34 +468,32 @@ inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             return 1;
         }
     }
-    return CallNextHookEx(g_hooks.mouseHook, nCode, wParam, lParam);
+    return CallNextHookEx(g_hooks.mouseHook.load(std::memory_order_relaxed), nCode, wParam, lParam);
 }
 
 inline bool InstallKeyboardHook(const std::string& reason) {
-    HHOOK replacement = SetWindowsHookExW(WH_KEYBOARD_LL, KbHookProc, GetModuleHandleW(nullptr), 0);
-    if (!replacement) {
+    if (!SendHookThreadCmd(WM_HOOK_INSTALL_KB)) {
         g_log.HealthLog("hook install failed reason=" + reason + " error=" + std::to_string(GetLastError()));
         return false;
     }
-    HHOOK previous = g_hooks.kbHook;
-    g_hooks.kbHook = replacement;
-    if (previous && previous != replacement) UnhookWindowsHookEx(previous);
     g_hooks.generation++;
     g_hooks.awaitingVerification = true;
-    g_hooks.tabHookDown = g_hooks.tabPassedDown = g_act.pendingStart = g_act.pendingReverse = false;
-    g_hooks.navKeysDownMask = 0;
+    g_act.pendingStart.store(false, std::memory_order_release);
+    g_act.pendingReverse.store(false, std::memory_order_release);
     g_hooks.keysDownSince = 0;
-    g_log.HealthLog("hook installed generation=" + std::to_string(g_hooks.generation) + " reason=" + reason + "; awaiting input callback");
+    g_log.HealthLog("hook installed generation=" + std::to_string(g_hooks.generation) + " reason=" + reason +
+                    " tid=" + std::to_string(g_hooks.threadId) + "; awaiting input callback");
     return true;
 }
 
 inline bool SendHookProbe(int64_t nowMs) {
     LASTINPUTINFO li{sizeof(li), 0};
     if (GetLastInputInfo(&li)) g_hooks.lastCheckedInputTime = li.dwTime;
-    INPUT in = KeyInput(VK_F24, true, g_hooks.probeTag);
-    g_hooks.lastProbeInputTime = CurrentTick();
-    in.ki.time = g_hooks.lastProbeInputTime;
-    g_hooks.probeSeen = false;
+    INPUT in = KeyInput(VK_F24, true, g_hooks.probeTag.load(std::memory_order_acquire));
+    uint32_t tick = CurrentTick();
+    g_hooks.lastProbeInputTime.store(tick, std::memory_order_release);
+    in.ki.time = tick;
+    g_hooks.probeSeen.store(false, std::memory_order_release);
     g_hooks.probeSentAt = nowMs;
     if (SendInput(1, &in, sizeof(INPUT)) == 1) return true;
     g_hooks.probeSentAt = -1;
@@ -319,7 +501,8 @@ inline bool SendHookProbe(int64_t nowMs) {
 }
 
 inline bool HookInputNeedsProbe(uint32_t lastInputTime) {
-    return lastInputTime != g_hooks.lastCheckedInputTime && lastInputTime != g_hooks.lastProbeInputTime;
+    return lastInputTime != g_hooks.lastCheckedInputTime &&
+           lastInputTime != g_hooks.lastProbeInputTime.load(std::memory_order_acquire);
 }
 
 struct HookKeysGate {
@@ -373,14 +556,14 @@ inline void HookHealthTick(int64_t nowMs) {
         g_hooks.keysDownSince = 0;
         return;
     }
-    if (g_hooks.kbHook && g_hooks.recoveryReason.empty() && !g_hooks.awaitingVerification) {
+    if (g_hooks.kbHook.load(std::memory_order_acquire) && g_hooks.recoveryReason.empty() && !g_hooks.awaitingVerification) {
         LASTINPUTINFO li{sizeof(li), 0};
         if (!GetLastInputInfo(&li) || !HookInputNeedsProbe(li.dwTime)) {
             g_hooks.keysDownSince = 0;
             return;
         }
     }
-    bool needsRecovery = (!g_hooks.kbHook || !g_hooks.recoveryReason.empty());
+    bool needsRecovery = (!g_hooks.kbHook.load(std::memory_order_acquire) || !g_hooks.recoveryReason.empty());
     HookKeysGate gate = EvaluateHookKeysGate(needsRecovery, HookKeysDown(), g_hooks.keysDownSince, nowMs);
     if (gate.defer) return;
     if (gate.logRecoveryProceeding) {

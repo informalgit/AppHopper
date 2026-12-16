@@ -283,6 +283,54 @@ inline int RunSelfTests() {
         Check(!IsVdmRpcDisconnected(S_OK), "S_OK falsely flagged as RPC disconnect");
     });
 
+    RunTest("dedicated TIME_CRITICAL hook thread isolates WH_KEYBOARD_LL from UI thread", [] {
+        Check(StartHookThread(), "StartHookThread failed");
+        Check(g_hooks.threadId != 0 && g_hooks.threadId != GetCurrentThreadId(),
+              "hook thread was not isolated from UI thread");
+        Check(GetThreadPriority(g_hooks.threadHandle) == THREAD_PRIORITY_TIME_CRITICAL,
+              "hook thread priority is not TIME_CRITICAL");
+        g_hooks.probeTag.store(static_cast<ULONG_PTR>(0x41504851u ^ GetCurrentProcessId()), std::memory_order_release);
+        Check(InstallKeyboardHook("thread-isolation-test"), "InstallKeyboardHook failed");
+        g_hooks.probeSeen.store(false, std::memory_order_release);
+        Check(SendHookProbe(QpcToMs(QpcNow())), "SendHookProbe failed");
+        int64_t deadline = QpcNow() + QpcFreq() * 2;
+        while (!g_hooks.probeSeen.load(std::memory_order_acquire) && QpcNow() < deadline) {
+            Sleep(5); // Intentionally do NOT pump UI thread messages
+        }
+        bool seen = g_hooks.probeSeen.load(std::memory_order_acquire);
+        UninstallKeyboardHook();
+        StopHookThread();
+        Check(seen, "dedicated hook thread did not process input while UI thread was blocked");
+    });
+
+    RunTest("fast-path enumeration rejects toolwindows without table insertion", [] {
+        HWND tw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"ToolWin",
+                                  WS_POPUP | WS_VISIBLE, 10, 10, 80, 80, nullptr, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
+        Check(tw != nullptr, "failed to create toolwindow");
+        g_windowTable.erase(tw);
+        const char* why = AltTabIneligibleIgnoreChain(tw);
+        bool inserted = (g_windowTable.count(tw) != 0);
+        DestroyWindow(tw);
+        Check(why != nullptr && std::strcmp(why, "toolwindow") == 0, "toolwindow not rejected");
+        Check(!inserted, "toolwindow was inserted into windowTable");
+    });
+
+    RunTest("hit-test snapshot isolates mouse coordinates and session sequence", [] {
+        logic::OverlayLayout L{};
+        logic::ComputeLayout(RECT{0, 0, 1920, 1080}, 4, 1.0, L);
+        RECT panelRc{100, 100, 100 + L.panelW, 100 + L.panelH};
+        UpdateHitTestSnapshot(panelRc, 0, L, 42);
+        RECT t0 = logic::TileRect(L, 0);
+        int cx = panelRc.left + (t0.left + t0.right) / 2;
+        int cy = panelRc.top + (t0.top + t0.bottom) / 2;
+        AcquireSRWLockShared(&g_hooks.hitLock);
+        int slot = SlotAtPhysicalSnapshot(cx, cy, g_hooks.hitPanelRect, g_hooks.hitLayout);
+        uint32_t seq = g_hooks.hitSessionSeq;
+        ReleaseSRWLockShared(&g_hooks.hitLock);
+        Check(slot == 0 && seq == 42, "hit-test snapshot mismatch");
+    });
+
     RunTest("autostart task XML round-trips and validates executable and SID", [] {
         std::wstring sid = L"S-1-5-21-1000-2000-3000-1001";
         std::wstring exe = L"C:\\Portable\\AppHopper\\AppHopper.exe";
@@ -326,6 +374,115 @@ inline int RunSelfTests() {
         GetProcessHandleCount(GetCurrentProcess(), &hnd1);
         g_renderer.DestroyOverlayWindows();
         Check(gdi1 <= gdi0 + 2 && usr1 <= usr0 + 2 && hnd1 <= hnd0 + 4, "resource leak detected across 30 cycles");
+    });
+
+    RunTest("alt menu mask state machine and DefWindowProc SC_KEYMENU suppression", [] {
+        Check(MapVirtualKeyW(kMenuMaskVk, MAPVK_VK_TO_CHAR) == 0, "menu mask vk produced a character");
+
+        static int maskEmitCount = 0;
+        static bool maskEmitSucceeds = true;
+        maskEmitCount = 0;
+        maskEmitSucceeds = true;
+        auto fakeSendMask = []() -> bool {
+            if (!maskEmitSucceeds) return false;
+            maskEmitCount++;
+            return true;
+        };
+
+        bool masked = false;
+        Check(!UpdateAltMenuMaskOnKey(masked, VK_TAB, false, true), "Tab misclassified as Alt");
+        EnsureAltMenuMasked(masked, fakeSendMask);
+        Check(masked && maskEmitCount == 1, "first captured Alt+Tab did not emit mask");
+        Check(!UpdateAltMenuMaskOnKey(masked, VK_TAB, true, true), "Tab up misclassified as Alt");
+        Check(!UpdateAltMenuMaskOnKey(masked, VK_TAB, false, true), "second Tab misclassified as Alt");
+        EnsureAltMenuMasked(masked, fakeSendMask);
+        Check(masked && maskEmitCount == 1, "repeated Tab while Alt held re-emitted mask");
+        Check(UpdateAltMenuMaskOnKey(masked, VK_LMENU, true, false), "LMENU up not detected");
+        Check(!masked, "Alt up did not clear menu mask state");
+        EnsureAltMenuMasked(masked, fakeSendMask);
+        Check(masked && maskEmitCount == 2, "next Alt+Tab session did not emit mask");
+        Check(!UpdateAltMenuMaskOnKey(masked, VK_SHIFT, false, false) && !masked,
+              "missing Alt up did not self-heal when altFlag became false");
+        maskEmitSucceeds = false;
+        EnsureAltMenuMasked(masked, fakeSendMask);
+        Check(!masked && maskEmitCount == 2, "failed mask emission latched masked=true");
+
+        static int keyMenuCount = 0;
+        keyMenuCount = 0;
+        struct MaskProbe {
+            static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+                if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU) {
+                    keyMenuCount++;
+                    return 0;
+                }
+                return DefWindowProcW(hw, msg, wp, lp);
+            }
+        };
+        static const wchar_t* kMaskProbeClass = L"AppHopperMenuMaskProbeWin";
+        static bool probeClassRegistered = false;
+        if (!probeClassRegistered) {
+            WNDCLASSEXW wc{sizeof(wc)};
+            wc.lpfnWndProc = &MaskProbe::WndProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = kMaskProbeClass;
+            RegisterClassExW(&wc);
+            probeClassRegistered = true;
+        }
+        HWND probeWin = CreateWindowExW(0, kMaskProbeClass, L"MaskProbe", WS_OVERLAPPEDWINDOW,
+                                        40, 40, 200, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        Check(probeWin != nullptr, "failed to create menu mask probe window");
+        const LPARAM altDownLp = static_cast<LPARAM>((0x38UL << 16) | (1UL << 29) | 1UL);
+        const LPARAM altUpLp = static_cast<LPARAM>((0x38UL << 16) | (1UL << 30) | (1UL << 31) | 1UL);
+        const LPARAM maskDownLp = static_cast<LPARAM>((1UL << 29) | 1UL);
+        const LPARAM maskUpLp = static_cast<LPARAM>((1UL << 29) | (1UL << 30) | (1UL << 31) | 1UL);
+        try {
+            SendMessageW(probeWin, WM_SYSKEYDOWN, VK_MENU, altDownLp);
+            SendMessageW(probeWin, WM_SYSKEYUP, VK_MENU, altUpLp);
+            Check(keyMenuCount == 1, "bare Alt did not trigger DefWindowProc SC_KEYMENU baseline");
+
+            keyMenuCount = 0;
+            SendMessageW(probeWin, WM_SYSKEYDOWN, VK_MENU, altDownLp);
+            SendMessageW(probeWin, WM_SYSKEYDOWN, kMenuMaskVk, maskDownLp);
+            SendMessageW(probeWin, WM_SYSKEYUP, kMenuMaskVk, maskUpLp);
+            SendMessageW(probeWin, WM_SYSKEYUP, VK_MENU, altUpLp);
+            Check(keyMenuCount == 0, "masked Alt still triggered DefWindowProc SC_KEYMENU");
+
+            keyMenuCount = 0;
+            SendMessageW(probeWin, WM_SYSKEYDOWN, VK_MENU, altDownLp);
+            SendMessageW(probeWin, WM_SYSKEYUP, VK_MENU, altUpLp);
+            Check(keyMenuCount == 1, "bare Alt after masked sequence did not preserve menu behavior");
+        } catch (...) {
+            DestroyWindow(probeWin);
+            throw;
+        }
+        DestroyWindow(probeWin);
+    });
+
+    RunTest("AttachThreadInput bypass guard catches explorer.exe and leaves normal windows eligible", [] {
+        Check(IsExplorerExePath(L"C:\\Windows\\explorer.exe"), "lowercase explorer.exe not detected");
+        Check(IsExplorerExePath(L"C:\\Windows\\EXPLORER.EXE"), "uppercase EXPLORER.EXE not detected");
+        Check(!IsExplorerExePath(L"C:\\Tools\\not_explorer.exe"), "non-explorer exe misclassified");
+        Check(!IsExplorerExePath(L""), "empty path misclassified as explorer.exe");
+
+        HWND desktop = GetDesktopWindow();
+        Check(IsExplorerProcessWindow(desktop), "desktop window not recognized as explorer/shell");
+        const char* desktopReason = ThreadAttachBypassReason(desktop);
+        Check(desktopReason != nullptr && std::strcmp(desktopReason, "explorer.exe") == 0,
+              "desktop window did not return explorer.exe bypass reason");
+
+        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+            Check(IsExplorerProcessWindow(tray), "Shell_TrayWnd not recognized as explorer/shell");
+            const char* trayReason = ThreadAttachBypassReason(tray);
+            Check(trayReason != nullptr && std::strcmp(trayReason, "explorer.exe") == 0,
+                  "Shell_TrayWnd did not return explorer.exe bypass reason");
+        }
+
+        HWND normal = CreateTestWindow(40, 40, 120, 80, nullptr, false);
+        Check(normal != nullptr, "failed to create normal test window");
+        bool isExp = IsExplorerProcessWindow(normal);
+        const char* normalReason = ThreadAttachBypassReason(normal);
+        DestroyWindow(normal);
+        Check(!isExp && normalReason == nullptr, "normal test window wrongly bypassed AttachThreadInput");
     });
 
     // ================= 4 Micro-Benchmarks =================
@@ -385,7 +542,7 @@ inline int RunSelfTests() {
 
 inline int RunHookHealthTests() {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    g_hooks.probeTag = static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId());
+    g_hooks.probeTag.store(static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId()), std::memory_order_release);
     if (!InstallKeyboardHook("self-test")) {
         std::printf("FAIL hook-health-test: InstallKeyboardHook failed\n");
         return 1;
@@ -394,15 +551,16 @@ inline int RunHookHealthTests() {
     g_hooks.nextProbeAt = 0;
     HookHealthTick(now);
     int64_t deadline = QpcNow() + QpcFreq() * 2;
-    while (!g_hooks.probeSeen && QpcNow() < deadline) {
+    while (!g_hooks.probeSeen.load(std::memory_order_acquire) && QpcNow() < deadline) {
         PumpMessagesOnce();
         Sleep(10);
     }
-    UnhookWindowsHookEx(g_hooks.kbHook);
-    g_hooks.kbHook = nullptr;
+    bool seen = g_hooks.probeSeen.load(std::memory_order_acquire);
+    UninstallKeyboardHook();
+    StopHookThread();
     std::printf("%s hook-health-test probeSeen=%s\n",
-                g_hooks.probeSeen ? "PASS" : "FAIL", g_hooks.probeSeen ? "true" : "false");
-    return g_hooks.probeSeen ? 0 : 1;
+                seen ? "PASS" : "FAIL", seen ? "true" : "false");
+    return seen ? 0 : 1;
 }
 
 inline int RunStartupBench(int64_t entryQpc) {
@@ -421,7 +579,8 @@ inline int RunStartupBench(int64_t entryQpc) {
                 pmc.PrivateUsage / 1000000.0);
     UninstallWindowEventHooks();
     UninstallForegroundHook();
-    if (g_hooks.kbHook) { UnhookWindowsHookEx(g_hooks.kbHook); g_hooks.kbHook = nullptr; }
+    UninstallKeyboardHook();
+    StopHookThread();
     g_icons.Shutdown();
     g_renderer.DestroyOverlayWindows();
     return 0;
@@ -430,7 +589,7 @@ inline int RunStartupBench(int64_t entryQpc) {
 inline int RunIdleBench(int seconds) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (seconds < 1) seconds = 1;
-    g_hooks.probeTag = static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId());
+    g_hooks.probeTag.store(static_cast<ULONG_PTR>(0x41504850u ^ GetCurrentProcessId()), std::memory_order_release);
     g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr));
     g_icons.Init(g_app.msgHwnd);
     InstallKeyboardHook("idle-bench");
@@ -481,7 +640,8 @@ inline int RunIdleBench(int seconds) {
     KillTimer(g_app.msgHwnd, kTimerHookHealth);
     UninstallWindowEventHooks();
     UninstallForegroundHook();
-    if (g_hooks.kbHook) { UnhookWindowsHookEx(g_hooks.kbHook); g_hooks.kbHook = nullptr; }
+    UninstallKeyboardHook();
+    StopHookThread();
     g_icons.Shutdown();
     g_renderer.DestroyOverlayWindows();
     return 0;

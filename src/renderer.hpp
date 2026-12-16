@@ -818,10 +818,6 @@ struct OverlayRenderer {
 
     bool EnsureOverlayTopmost(const logic::OverlayLayout& L, HWND fgRef, bool show, bool placed) {
         if (!panelHwnd || !chromeHwnd) return false;
-        UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0u) | (placed ? (SWP_NOSIZE | SWP_NOMOVE) : 0u);
-        SetWindowPos(panelHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags);
-        SetWindowPos(chromeHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags | SWP_NOOWNERZORDER);
-
         auto stillCompromised = [&]() {
             bool panelTm = (GetWindowLongW(panelHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             bool chromeTm = (GetWindowLongW(chromeHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -839,9 +835,30 @@ struct OverlayRenderer {
         };
 
         if (stillCompromised()) {
-            SetWindowPos(panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(panelHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags);
-            SetWindowPos(chromeHwnd, HWND_TOPMOST, L.panelX, L.panelY, L.panelW, L.panelH, flags | SWP_NOOWNERZORDER);
+            UINT zFlags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+            SetWindowPos(panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags);
+            SetWindowPos(chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags | SWP_NOOWNERZORDER);
+        }
+
+        if (show) {
+            UINT showFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | (placed ? (SWP_NOSIZE | SWP_NOMOVE) : 0u);
+            HDWP hdwp = BeginDeferWindowPos(2);
+            if (hdwp) {
+                hdwp = DeferWindowPos(hdwp, chromeHwnd, nullptr, L.panelX, L.panelY, L.panelW, L.panelH, showFlags);
+                if (hdwp) hdwp = DeferWindowPos(hdwp, panelHwnd, nullptr, L.panelX, L.panelY, L.panelW, L.panelH, showFlags);
+                if (!hdwp || !EndDeferWindowPos(hdwp)) hdwp = nullptr;
+            }
+            if (!hdwp) {
+                SetWindowPos(chromeHwnd, nullptr, L.panelX, L.panelY, L.panelW, L.panelH, showFlags);
+                SetWindowPos(panelHwnd, nullptr, L.panelX, L.panelY, L.panelW, L.panelH, showFlags);
+            }
+        }
+
+        if (stillCompromised()) {
+            UINT zFlags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+            SetWindowPos(panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, zFlags);
+            SetWindowPos(panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags);
+            SetWindowPos(chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags | SWP_NOOWNERZORDER);
         }
         return !stillCompromised();
     }

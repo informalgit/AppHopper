@@ -321,6 +321,16 @@ inline bool IsCloaked(HWND hwnd) {
     return WindowCloak(hwnd) != 0;
 }
 
+inline bool IsCloakedCached(HWND hwnd) {
+    if (g_windowEventsInstalled) {
+        auto it = g_windowTable.find(hwnd);
+        if (it != g_windowTable.end() && it->second.cloakValid && it->second.epoch == g_windowStateEpoch) {
+            return it->second.cloak != 0;
+        }
+    }
+    return IsCloaked(hwnd);
+}
+
 inline bool HasDisqualifyingCloak(HWND hwnd) {
     int cloak = WindowCloak(hwnd);
     if (cloak == 0) return false;
@@ -340,6 +350,11 @@ inline bool IsAlphaInvisible(HWND hwnd) {
 
 inline const char* AltTabIneligibleIgnoreChain(HWND hwnd) {
     if (!IsWindowVisible(hwnd)) return "invisible";
+    LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return "toolwindow";
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) <= 1 || (rc.bottom - rc.top) <= 1) return "tiny";
+
     TrackedWindow* tw = TrackWindowEntry(hwnd);
     std::wstring cn = (tw && !tw->className.empty()) ? tw->className : ClassNameOfRaw(hwnd);
     if (tw && tw->className.empty()) tw->className = cn;
@@ -347,7 +362,7 @@ inline const char* AltTabIneligibleIgnoreChain(HWND hwnd) {
     if (cn == L"#32769" || cn == L"Progman" || cn == L"WorkerW") return "desktop";
 
     int64_t nowMs = QpcToMs(QpcNow());
-    bool cacheFresh = g_windowEventsInstalled && tw && tw->epoch == g_windowStateEpoch && (nowMs - tw->verifiedAtMs) < 5000;
+    bool cacheFresh = g_windowEventsInstalled && tw && tw->epoch == g_windowStateEpoch && (nowMs - tw->verifiedAtMs) < 60000;
 
     if (!(cacheFresh && tw->cloakValid && tw->cloak == 0)) {
         int cloak = WindowCloak(hwnd);
@@ -364,12 +379,6 @@ inline const char* AltTabIneligibleIgnoreChain(HWND hwnd) {
     }
 
     if (IsAlphaInvisible(hwnd)) return "alpha-0";
-
-    LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return "toolwindow";
-
-    RECT rc{};
-    if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) <= 1 || (rc.bottom - rc.top) <= 1) return "tiny";
 
     std::wstring title;
     if (g_windowEventsInstalled && tw && !tw->titleDirty) {

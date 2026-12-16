@@ -28,6 +28,8 @@ BEGIN
     END
 END
 
-#ifdef APPHOPPER_EMBED_MANIFEST
+#ifdef APPHOPPER_EMBED_UIACCESS_MANIFEST
+1 24 "app.uiaccess.manifest"
+#elif defined(APPHOPPER_EMBED_MANIFEST)
 1 24 "app.manifest"
 #endif
