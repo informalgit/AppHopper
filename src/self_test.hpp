@@ -140,6 +140,44 @@ inline std::string CheckZOrderSourceInvariants(const std::string& filename, cons
     return {};
 }
 
+inline std::string CheckUIAccessInstallContract(const std::string& ps1Src, const std::string& manifestSrc) {
+    if (manifestSrc.find("uiAccess=\"true\"") == std::string::npos) return {};
+    if (ps1Src.find("<Command>$InstalledExe</Command>") != std::string::npos) {
+        return "install-uiaccess.ps1: direct <Command>$InstalledExe</Command> fails with 0x800702E4 on uiAccess=true; use rundll32.exe shell32.dll,ShellExec_RunDLL";
+    }
+    if (ps1Src.find("Win32_Process") != std::string::npos && ps1Src.find("MethodName Create") != std::string::npos) {
+        return "install-uiaccess.ps1: Win32_Process.Create fails on uiAccess=true; use Start-Process";
+    }
+    size_t tStart = ps1Src.find("<Task ");
+    size_t tEnd = (tStart == std::string::npos) ? std::string::npos : ps1Src.find("</Task>", tStart);
+    if (tStart == std::string::npos || tEnd == std::string::npos) {
+        return "install-uiaccess.ps1: missing <Task>...</Task> XML template";
+    }
+    std::string xmlTpl = ps1Src.substr(tStart, (tEnd + 7) - tStart);
+    auto replaceAll = [](std::string& s, const std::string& from, const std::string& to) {
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    std::wstring testSid = L"S-1-5-21-1000-2000-3000-1001";
+    std::wstring testExe = L"C:\\Program Files\\AppHopper\\AppHopper.exe";
+    replaceAll(xmlTpl, "$UserSid", WideToUtf8(testSid));
+    replaceAll(xmlTpl, "$([Security.SecurityElement]::Escape($Rundll32))", WideToUtf8(SystemRundll32Path()));
+    replaceAll(xmlTpl, "$([Security.SecurityElement]::Escape($LauncherArgs))", WideToUtf8(BuildUIAccessLauncherArgs(testExe)));
+    replaceAll(xmlTpl, "$([Security.SecurityElement]::Escape($InstallDir))", WideToUtf8(DirectoryOf(testExe)));
+
+    int wLen = MultiByteToWideChar(CP_UTF8, 0, xmlTpl.c_str(), static_cast<int>(xmlTpl.size()), nullptr, 0);
+    std::wstring renderedXml(static_cast<size_t>(wLen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, xmlTpl.c_str(), static_cast<int>(xmlTpl.size()), renderedXml.data(), wLen);
+
+    if (!StartupTaskXmlMatches(renderedXml, testExe, testSid, true)) {
+        return "install-uiaccess.ps1 Task XML drifted from src/autostart.hpp StartupTaskXmlMatches(..., uiAccess=true)";
+    }
+    return {};
+}
+
 inline int RunSelfTests() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     g_testFailures = 0;
@@ -743,6 +781,21 @@ inline int RunSelfTests() {
         std::string badExternal = "SetWindowPos(g_renderer.panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE);\n";
         Check(!CheckZOrderSourceInvariants("src\\app.hpp", badExternal).empty(),
               "CheckZOrderSourceInvariants failed to reject external overlay SetWindowPos");
+    });
+
+    RunTest("repo invariants: install-uiaccess.ps1 matches autostart UIAccess XML", [] {
+        std::string ps1Src = ReadRepoTextFile(L"install-uiaccess.ps1");
+        std::string manifestSrc = ReadRepoTextFile(L"app.uiaccess.manifest");
+        if (ps1Src.empty() || manifestSrc.empty()) return; // skipped if run outside repo root
+        std::string err = CheckUIAccessInstallContract(ps1Src, manifestSrc);
+        Check(err.empty(), err.c_str());
+
+        std::string badDirect = "<Task><Actions><Exec><Command>$InstalledExe</Command></Exec></Actions></Task>";
+        Check(!CheckUIAccessInstallContract(badDirect, manifestSrc).empty(),
+              "CheckUIAccessInstallContract failed to reject direct <Command>$InstalledExe</Command>");
+        std::string badWmi = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create\n<Task></Task>";
+        Check(!CheckUIAccessInstallContract(badWmi, manifestSrc).empty(),
+              "CheckUIAccessInstallContract failed to reject Win32_Process.Create");
     });
 
     // ================= 4 Micro-Benchmarks =================
