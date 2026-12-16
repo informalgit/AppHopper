@@ -141,6 +141,122 @@ inline int RunSelfTests() {
         g_mru = savedMru; g_observedForeground = savedObs; g_hasForegroundWatermark = savedWm;
     });
 
+    RunTest("MRU ignores ghost round-trip and hidden owned popup foreground", [] {
+        auto savedMru = g_mru;
+        auto savedObs = g_observedForeground;
+        bool savedWm = g_hasForegroundWatermark;
+        HWND a = CreateTestWindow(40, 40, 200, 100, nullptr, true);
+        HWND b = CreateTestWindow(60, 60, 200, 100, nullptr, true);
+        HWND c = CreateTestWindow(80, 80, 200, 100, nullptr, true);
+        HWND ownedHidden = CreateTestWindow(100, 100, 120, 80, b, false);
+        HWND ownedTool = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
+                                         WS_POPUP | WS_VISIBLE, 120, 120, 120, 80, b, nullptr,
+                                         GetModuleHandleW(nullptr), nullptr);
+        PumpMessagesOnce();
+        for (int w = 0; w < 25 && (!OnCurrentDesktop(a) || !OnCurrentDesktop(b) || !OnCurrentDesktop(c)); w++) {
+            Sleep(10);
+            PumpMessagesOnce();
+        }
+        try {
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_hasForegroundWatermark = false;
+
+            // 1. A -> B (50ms) -> A must ignore ghost round-trip B
+            HandleForegroundEvent(a, 1000, 1000, false);
+            HandleForegroundEvent(b, 2000, 2000, false);
+            HandleForegroundEvent(a, 2050, 2050, false);
+            bool bInMru = std::any_of(g_mru.begin(), g_mru.end(), [&](const ForegroundWindow& fw) {
+                return fw.hwnd == RepresentativeOf(b);
+            });
+            if (!(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(a) && !bInMru)) {
+                std::string diag = "ghost round-trip B polluted MRU: size=" + std::to_string(g_mru.size()) +
+                                   " mru0=" + (g_mru.empty() ? "none" : FormatHexPtr(g_mru[0].hwnd)) +
+                                   " repA=" + FormatHexPtr(RepresentativeOf(a)) +
+                                   " repB=" + FormatHexPtr(RepresentativeOf(b)) +
+                                   " obs=" + FormatHexPtr(g_observedForeground.hwnd) +
+                                   " bInMru=" + (bInMru ? "1" : "0");
+                throw std::runtime_error(diag);
+            }
+
+            // 2. A -> B (500ms) -> A records real dwell
+            HandleForegroundEvent(b, 3000, 3000, false);
+            HandleForegroundEvent(a, 3500, 3500, false);
+            Check(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(b),
+                  "real 500ms stay was not recorded");
+
+            // 3. A -> B (50ms) -> C preserves rapid 3-window switch
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            HandleForegroundEvent(a, 4000, 4000, false);
+            HandleForegroundEvent(b, 5000, 5000, false);
+            HandleForegroundEvent(c, 5050, 5050, false);
+            const char* whyB = AltTabIneligibilityReason(b);
+            const char* whyC = AltTabIneligibilityReason(c);
+            if (!(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(b))) {
+                std::string diag = "rapid 3-window switch lost previous window: size=" + std::to_string(g_mru.size()) +
+                                   " mru0=" + (g_mru.empty() ? "none" : FormatHexPtr(g_mru[0].hwnd)) +
+                                   " repB=" + FormatHexPtr(RepresentativeOf(b)) +
+                                   " whyB=" + (whyB ? whyB : "ok") +
+                                   " whyC=" + (whyC ? whyC : "ok");
+                throw std::runtime_error(diag);
+            }
+
+            // 4. Hidden/tool owned popups must not promote owner B
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            HandleForegroundEvent(a, 6000, 6000, false);
+            HandleForegroundEvent(ownedHidden, 7000, 7000, false);
+            HandleForegroundEvent(ownedTool, 7500, 7500, false);
+            Check(g_observedForeground.hwnd == RepresentativeOf(a),
+                  "hidden or tool owned popup promoted owner window");
+
+            // 5. Negative tick skew (eventTime < CurrentTick) must not wrap unsigned dwellMs
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            HandleForegroundEvent(a, 10000, 10000, false);
+            HandleForegroundEvent(b, 10010, 10010, false);
+            HandleForegroundEvent(a, 10008, 10012, false);
+            bool bWrapped = std::any_of(g_mru.begin(), g_mru.end(), [&](const ForegroundWindow& fw) {
+                return fw.hwnd == RepresentativeOf(b);
+            });
+            Check(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(a) && !bWrapped,
+                  "signed tick skew wrapped into ghost MRU entry");
+
+            // 6. SyncForegroundMru must also respect ghost round-trip filter
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            uint32_t nowTick = CurrentTick();
+            HandleForegroundEvent(a, nowTick - 1000, nowTick - 1000, false);
+            HandleForegroundEvent(b, nowTick - 20, nowTick - 20, false);
+            SyncForegroundMru(a);
+            bool bSynced = std::any_of(g_mru.begin(), g_mru.end(), [&](const ForegroundWindow& fw) {
+                return fw.hwnd == RepresentativeOf(b);
+            });
+            Check(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(a) && !bSynced,
+                  "SyncForegroundMru bypassed ghost round-trip filter");
+
+            // 7. verifyLiveForeground=true must not drop A -> B -> C when live foreground != A
+            HWND liveFg = GetForegroundWindow();
+            if (liveFg != a && NormalizeForeground(liveFg) != a) {
+                g_mru.clear();
+                g_observedForeground = ForegroundWindow{};
+                HandleForegroundEvent(a, 8000, 8000, false, false);
+                HandleForegroundEvent(b, 8500, 8500, false, true);
+                Check(g_observedForeground.hwnd == RepresentativeOf(b),
+                      "verifyLiveForeground dropped rapid A -> B -> C switch");
+            }
+        } catch (...) {
+            DestroyWindow(ownedTool); DestroyWindow(ownedHidden);
+            DestroyWindow(c); DestroyWindow(b); DestroyWindow(a);
+            g_mru = savedMru; g_observedForeground = savedObs; g_hasForegroundWatermark = savedWm;
+            throw;
+        }
+        DestroyWindow(ownedTool); DestroyWindow(ownedHidden);
+        DestroyWindow(c); DestroyWindow(b); DestroyWindow(a);
+        g_mru = savedMru; g_observedForeground = savedObs; g_hasForegroundWatermark = savedWm;
+    });
+
     RunTest("popup delay clamps bounds and deferred reveal skips overlay on quick tap", [] {
         Check(ClampPopupDelayMs(-5) == 0 && ClampPopupDelayMs(80) == 80 && ClampPopupDelayMs(5000) == kMaxPopupDelayMs,
               "popup delay clamp failed");

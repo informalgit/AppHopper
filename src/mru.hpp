@@ -15,6 +15,7 @@ struct ForegroundWindow {
 
 inline constexpr size_t kMruLimit = 24;
 inline constexpr uint32_t kShortRoundTripMs = 400;
+inline constexpr uint32_t kGhostFocusRoundTripMs = 250;
 inline constexpr uint32_t kRecentlyForegroundMs = 15000;
 inline constexpr uint32_t kForegroundWatermarkWindowMs = 1000;
 
@@ -96,8 +97,16 @@ inline void ObserveForeground(const ForegroundWindow& current) {
         return;
     }
     if (g_observedForeground.hwnd) {
-        if (static_cast<uint32_t>(current.tick - g_observedForeground.tick) >= kShortRoundTripMs ||
-            AltTabIneligibilityReason(g_observedForeground.hwnd) == nullptr) {
+        int32_t dwellMs = static_cast<int32_t>(current.tick - g_observedForeground.tick);
+        bool returningToPrevious = !g_mru.empty() && SameForegroundWindow(current, g_mru[0]);
+        bool ghostRoundTrip = returningToPrevious &&
+            (dwellMs < static_cast<int32_t>(kGhostFocusRoundTripMs) ||
+             (dwellMs < static_cast<int32_t>(kShortRoundTripMs) &&
+              AltTabIneligibilityReason(g_observedForeground.hwnd) != nullptr));
+        if (ghostRoundTrip) {
+            g_log.HealthLog("mru ignored ghost roundtrip hwnd=" + FormatHexPtr(g_observedForeground.hwnd) +
+                            " dwellMs=" + std::to_string(dwellMs));
+        } else {
             PushMru(g_observedForeground, current.tick);
         }
     }
@@ -115,16 +124,9 @@ inline bool SyncForegroundMru(HWND foreground) {
     ForegroundWindow current = CaptureForeground(foreground, tick);
     bool wasObserved = current.hwnd != nullptr && SameForegroundWindow(current, g_observedForeground) && !g_observedForeground.fromPoll;
     if (current.hwnd) {
-        if (SameForegroundWindow(current, g_observedForeground)) {
-            PushMru(current, tick);
-            g_observedForeground.tick = tick;
-            g_observedForeground.fromPoll = false;
-        } else {
-            if (g_observedForeground.hwnd) PushMru(g_observedForeground, tick);
-            PushMru(current, tick);
-            g_observedForeground = current;
-            g_observedForeground.fromPoll = true;
-        }
+        current.fromPoll = !wasObserved;
+        ObserveForeground(current);
+        PushMru(g_observedForeground, tick);
     }
     return wasObserved;
 }
@@ -147,7 +149,8 @@ inline void RememberActivation(HWND source, HWND target) {
     g_lastReconciledRepForeground = nullptr;
 }
 
-inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now, bool ignoreOwn) {
+inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now,
+                                  bool ignoreOwn, bool verifyLiveForeground = false) {
     if (!hwnd || g_committing) return;
     if (g_hasForegroundWatermark) {
         if (static_cast<uint32_t>(now - g_ignoreForegroundThrough) >= kForegroundWatermarkWindowMs) {
@@ -159,9 +162,28 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now, b
         }
     }
     if (ignoreOwn && IsOwnWindow(hwnd)) return;
+    LONG rawEx = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    bool rawToolOnly = (rawEx & WS_EX_TOOLWINDOW) != 0 && (rawEx & WS_EX_APPWINDOW) == 0;
+    if (!IsWindowVisible(hwnd) || rawToolOnly) {
+        if (verifyLiveForeground) {
+            g_log.HealthLog("mru ignored hidden/tool foreground raw=" + FormatHexPtr(hwnd));
+        }
+        return;
+    }
     HWND rep = NormalizeForeground(hwnd);
     if (!rep) return;
     if (AltTabIneligibilityReason(rep) != nullptr) return;
+    if (verifyLiveForeground) {
+        HWND liveFg = GetForegroundWindow();
+        if (!liveFg || (ignoreOwn && IsOwnWindow(liveFg))) return;
+        HWND liveRep = NormalizeForeground(liveFg);
+        if (liveFg != hwnd && liveRep != rep &&
+            g_observedForeground.hwnd != nullptr && liveRep == g_observedForeground.hwnd) {
+            g_log.HealthLog("mru ignored stale foreground raw=" + FormatHexPtr(hwnd) +
+                            " rep=" + FormatHexPtr(rep) + " live=" + FormatHexPtr(liveFg));
+            return;
+        }
+    }
     g_lastReconciledRawForeground = nullptr;
     g_lastReconciledRepForeground = nullptr;
     ObserveForeground(CaptureForeground(rep, eventTime));
@@ -169,7 +191,7 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now, b
 
 inline void CALLBACK OnForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD eventTime) {
     if (idObject != 0 || idChild != 0) return;
-    HandleForegroundEvent(hwnd, eventTime, CurrentTick(), true);
+    HandleForegroundEvent(hwnd, eventTime, CurrentTick(), true, true);
 }
 
 inline void ReconcileForeground(bool force = false) {

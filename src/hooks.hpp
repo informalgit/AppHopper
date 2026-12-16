@@ -29,8 +29,8 @@ struct HookState {
     bool tabHookDown = false;
     bool tabPassedDown = false;
     bool altMenuMasked = false;
-    uint32_t navKeysDownMask = 0;
-    bool swallowMouseUp = false;
+    std::atomic<uint32_t> navKeysDownMask{0};
+    std::atomic<bool> swallowMouseUp{false};
     uint32_t swallowMouseUpAt = 0;
 
     std::atomic<uint32_t> hookEventTime{0};
@@ -172,7 +172,7 @@ inline DWORD WINAPI HookThreadProc(LPVOID) {
                     g_hooks.tabHookDown = false;
                     g_hooks.tabPassedDown = false;
                     g_hooks.altMenuMasked = false;
-                    g_hooks.navKeysDownMask = 0;
+                    g_hooks.navKeysDownMask.store(0, std::memory_order_release);
                     g_hooks.cmdSuccess.store(true, std::memory_order_release);
                 } else {
                     g_hooks.cmdSuccess.store(false, std::memory_order_release);
@@ -186,7 +186,7 @@ inline DWORD WINAPI HookThreadProc(LPVOID) {
                 g_hooks.tabHookDown = false;
                 g_hooks.tabPassedDown = false;
                 g_hooks.altMenuMasked = false;
-                g_hooks.navKeysDownMask = 0;
+                g_hooks.navKeysDownMask.store(0, std::memory_order_release);
                 g_hooks.cmdSuccess.store(true, std::memory_order_release);
                 if (g_hooks.cmdEvent) SetEvent(g_hooks.cmdEvent);
                 continue;
@@ -201,7 +201,7 @@ inline DWORD WINAPI HookThreadProc(LPVOID) {
                 continue;
             }
             if (msg.message == WM_HOOK_UNINSTALL_MOUSE) {
-                g_hooks.swallowMouseUp = false;
+                g_hooks.swallowMouseUp.store(false, std::memory_order_release);
                 HHOOK prev = g_hooks.mouseHook.exchange(nullptr, std::memory_order_acq_rel);
                 if (prev) UnhookWindowsHookEx(prev);
                 g_hooks.cmdSuccess.store(true, std::memory_order_release);
@@ -213,7 +213,7 @@ inline DWORD WINAPI HookThreadProc(LPVOID) {
         DispatchMessageW(&msg);
     }
 
-    g_hooks.swallowMouseUp = false;
+    g_hooks.swallowMouseUp.store(false, std::memory_order_release);
     if (HHOOK mh = g_hooks.mouseHook.exchange(nullptr, std::memory_order_acq_rel)) UnhookWindowsHookEx(mh);
     if (HHOOK kh = g_hooks.kbHook.exchange(nullptr, std::memory_order_acq_rel)) UnhookWindowsHookEx(kh);
     return 0;
@@ -239,7 +239,7 @@ inline bool SendHookThreadCmd(UINT msg) {
     if (GetCurrentThreadId() == g_hooks.threadId) return false;
     ResetEvent(g_hooks.cmdEvent);
     if (!PostThreadMessageW(g_hooks.threadId, msg, 0, 0)) return false;
-    WaitForSingleObject(g_hooks.cmdEvent, 2000);
+    if (WaitForSingleObject(g_hooks.cmdEvent, 2000) != WAIT_OBJECT_0) return false;
     return g_hooks.cmdSuccess.load(std::memory_order_acquire);
 }
 
@@ -261,7 +261,7 @@ inline void InstallMouseHook() {
 
 inline void UninstallMouseHook() {
     if (GetCurrentThreadId() == g_hooks.threadId) {
-        g_hooks.swallowMouseUp = false;
+        g_hooks.swallowMouseUp.store(false, std::memory_order_release);
         if (HHOOK prev = g_hooks.mouseHook.exchange(nullptr, std::memory_order_acq_rel)) {
             UnhookWindowsHookEx(prev);
         }
@@ -368,8 +368,8 @@ inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (inSession && s->vkCode >= VK_LEFT && s->vkCode <= VK_DOWN) {
                 uint32_t bit = 1u << (s->vkCode - VK_LEFT);
                 if (up) {
-                    if ((g_hooks.navKeysDownMask & bit) != 0) {
-                        g_hooks.navKeysDownMask &= ~bit;
+                    if ((g_hooks.navKeysDownMask.load(std::memory_order_acquire) & bit) != 0) {
+                        g_hooks.navKeysDownMask.fetch_and(~bit, std::memory_order_acq_rel);
                         return 1;
                     }
                 } else {
@@ -377,7 +377,7 @@ inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                                    : (s->vkCode == VK_LEFT) ? PostAppMsg(WM_APP_PREV)
                                    : PostAppMsg(WM_APP_MOVE_ROW, (s->vkCode == VK_UP) ? static_cast<WPARAM>(-1) : 1);
                     if (postedNav) {
-                        g_hooks.navKeysDownMask |= bit;
+                        g_hooks.navKeysDownMask.fetch_or(bit, std::memory_order_acq_rel);
                         return 1;
                     }
                 }
@@ -411,16 +411,16 @@ inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             CancelDeferredActivation();
         }
     }
-    if (nCode >= 0 && g_hooks.swallowMouseUp) {
+    if (nCode >= 0 && g_hooks.swallowMouseUp.load(std::memory_order_acquire)) {
         if (wParam == WM_LBUTTONUP) {
-            g_hooks.swallowMouseUp = false;
+            g_hooks.swallowMouseUp.store(false, std::memory_order_release);
             if (!g_session.load(std::memory_order_acquire) && !g_act.deferredPending.load(std::memory_order_acquire)) {
                 UninstallMouseHook();
             }
             return 1;
         }
         if (static_cast<int32_t>(CurrentTick() - g_hooks.swallowMouseUpAt) > 5000) {
-            g_hooks.swallowMouseUp = false;
+            g_hooks.swallowMouseUp.store(false, std::memory_order_release);
             if (!g_session.load(std::memory_order_acquire) && !g_act.deferredPending.load(std::memory_order_acquire)) {
                 UninstallMouseHook();
             }
@@ -445,7 +445,7 @@ inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (inside) {
                 int slot = SlotAtPhysicalSnapshot(s->pt.x, s->pt.y, panelRect, layout);
                 if (slot >= 0) {
-                    g_hooks.swallowMouseUp = true;
+                    g_hooks.swallowMouseUp.store(true, std::memory_order_release);
                     g_hooks.swallowMouseUpAt = CurrentTick();
                     size_t idx = static_cast<size_t>(pageStart + slot);
                     PostAppMsg(WM_APP_COMMITAT, static_cast<WPARAM>(idx), static_cast<LPARAM>(seq));
@@ -453,13 +453,13 @@ inline LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
-            g_hooks.swallowMouseUp = true;
+            g_hooks.swallowMouseUp.store(true, std::memory_order_release);
             g_hooks.swallowMouseUpAt = CurrentTick();
             PostAppMsg(WM_APP_CANCEL);
             return 1;
         }
-        if (wParam == WM_LBUTTONUP && g_hooks.swallowMouseUp) {
-            g_hooks.swallowMouseUp = false;
+        if (wParam == WM_LBUTTONUP && g_hooks.swallowMouseUp.load(std::memory_order_acquire)) {
+            g_hooks.swallowMouseUp.store(false, std::memory_order_release);
             return 1;
         }
         if (wParam == WM_MOUSEWHEEL) {

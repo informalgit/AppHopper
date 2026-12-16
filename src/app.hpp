@@ -126,7 +126,7 @@ inline void EndSession(bool keepMouseHook = false, bool asyncThumbs = false) {
         KillTimer(g_app.msgHwnd, kTimerIconRefresh);
     }
     g_app.overlayRevealed = false;
-    g_hooks.navKeysDownMask = 0;
+    g_hooks.navKeysDownMask.store(0, std::memory_order_release);
     UpdateHookHealthTimerInterval();
     if (g_app.moveCount > 0) {
         double avgMs = (QpcToUs(g_app.moveTotalTicks) / 1000.0) / static_cast<double>(g_app.moveCount);
@@ -139,7 +139,7 @@ inline void EndSession(bool keepMouseHook = false, bool asyncThumbs = false) {
         g_app.moveTotalTicks = 0;
         g_app.moveMaxTicks = 0;
     }
-    if (!keepMouseHook && !g_hooks.swallowMouseUp) UninstallMouseHook();
+    if (!keepMouseHook && !g_hooks.swallowMouseUp.load(std::memory_order_acquire)) UninstallMouseHook();
     g_renderer.HideOverlay(g_app.msgHwnd, &g_app.apps, asyncThumbs);
     g_app.apps.clear();
     g_app.sessionForeground = nullptr;
@@ -479,7 +479,7 @@ inline void Commit() {
                   static_cast<long long>(QpcToUs(totalTicks)));
     g_log.HealthLog(buf);
 
-    if (!g_session && !g_act.deferredPending && !g_hooks.swallowMouseUp) UninstallMouseHook();
+    if (!g_session && !g_act.deferredPending && !g_hooks.swallowMouseUp.load(std::memory_order_acquire)) UninstallMouseHook();
     FinishForegroundHandoff(armWatermark);
     if (g_act.pendingStart) {
         g_act.pendingStart = false;
