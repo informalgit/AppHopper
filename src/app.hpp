@@ -248,7 +248,7 @@ inline void StartSession(bool reverse) {
         fgExe = WindowExeCore(fg);
         if (fgExe.empty()) return;
     }
-    bool foregroundWasObserved = SyncForegroundMru(fg);
+    bool foregroundWasObserved = SyncForegroundMru(fg, true);
     g_hooks.sessionSeq.fetch_add(1, std::memory_order_acq_rel);
     CancelDeferredActivation();
 

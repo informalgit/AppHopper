@@ -40,7 +40,44 @@ inline bool IsOwnWindow(HWND hwnd) {
     return pid != 0 && pid == GetCurrentProcessId();
 }
 
-inline ForegroundWindow CaptureForeground(HWND hwnd, uint32_t tick) {
+inline bool IsHiddenOrToolForeground(HWND hwnd) {
+    if (!hwnd) return true;
+    LONG rawEx = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    bool rawToolOnly = (rawEx & WS_EX_TOOLWINDOW) != 0 && (rawEx & WS_EX_APPWINDOW) == 0;
+    return !IsWindowVisible(hwnd) || rawToolOnly;
+}
+
+class EligibleForeground;
+inline EligibleForeground ResolveEligibleForeground(HWND raw, bool ignoreOwn, const char** rejectReason = nullptr);
+
+class EligibleForeground {
+    HWND rep_ = nullptr;
+    explicit EligibleForeground(HWND rep) : rep_(rep) {}
+    friend EligibleForeground ResolveEligibleForeground(HWND raw, bool ignoreOwn, const char** rejectReason);
+public:
+    EligibleForeground() = default;
+    HWND hwnd() const { return rep_; }
+    explicit operator bool() const { return rep_ != nullptr; }
+};
+
+inline EligibleForeground ResolveEligibleForeground(HWND raw, bool ignoreOwn, const char** rejectReason) {
+    auto fail = [&](const char* r) {
+        if (rejectReason) *rejectReason = r;
+        return EligibleForeground{};
+    };
+    if (!raw) return fail("null");
+    if (ignoreOwn && IsOwnWindow(raw)) return fail("own");
+    if (IsHiddenOrToolForeground(raw)) return fail("hidden-or-tool");
+    HWND rep = NormalizeForeground(raw);
+    if (!rep) return fail("unnormalized");
+    if (AltTabIneligibilityReason(rep) != nullptr) return fail("ineligible");
+    if (rejectReason) *rejectReason = nullptr;
+    return EligibleForeground(rep);
+}
+
+namespace mru_detail {
+
+inline ForegroundWindow MakeForegroundWindow(HWND hwnd, uint32_t tick) {
     ForegroundWindow fw;
     if (!hwnd) return fw;
     DWORD pid = 0;
@@ -57,12 +94,15 @@ inline ForegroundWindow CaptureForeground(HWND hwnd, uint32_t tick) {
     return fw;
 }
 
-inline bool IsHiddenOrToolForeground(HWND hwnd) {
-    if (!hwnd) return true;
-    LONG rawEx = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    bool rawToolOnly = (rawEx & WS_EX_TOOLWINDOW) != 0 && (rawEx & WS_EX_APPWINDOW) == 0;
-    return !IsWindowVisible(hwnd) || rawToolOnly;
+inline ForegroundWindow CaptureForeground(EligibleForeground eligible, uint32_t tick) {
+    return eligible ? MakeForegroundWindow(eligible.hwnd(), tick) : ForegroundWindow{};
 }
+
+inline ForegroundWindow CaptureExplicitActivation(HWND hwnd, uint32_t tick) {
+    return MakeForegroundWindow(hwnd, tick);
+}
+
+} // namespace mru_detail
 
 inline bool SameForegroundWindow(const ForegroundWindow& a, const ForegroundWindow& b) {
     return a.hwnd != nullptr && a.hwnd == b.hwnd && a.thread == b.thread && a.pid == b.pid;
@@ -74,6 +114,8 @@ inline bool IsOriginalWindow(const ForegroundWindow& entry) {
     DWORD thread = GetWindowThreadProcessId(entry.hwnd, &pid);
     return thread == entry.thread && pid == entry.pid;
 }
+
+namespace mru_detail {
 
 inline void PushMru(const ForegroundWindow& entry, uint32_t now) {
     if (!entry.hwnd) return;
@@ -123,20 +165,23 @@ inline void ObserveForeground(const ForegroundWindow& current) {
     g_observedForeground = current;
 }
 
-inline bool SyncForegroundMru(HWND foreground) {
+} // namespace mru_detail
+
+inline bool SyncForegroundMru(HWND rawForeground, bool ignoreOwn = false) {
     uint32_t tick = CurrentTick();
-    if (foreground && AltTabIneligibilityReason(foreground) != nullptr) {
+    EligibleForeground eligible = ResolveEligibleForeground(rawForeground, ignoreOwn);
+    if (!eligible) {
         if (g_observedForeground.hwnd && AltTabIneligibilityReason(g_observedForeground.hwnd) == nullptr) {
-            PushMru(g_observedForeground, tick);
+            mru_detail::PushMru(g_observedForeground, tick);
         }
         return true;
     }
-    ForegroundWindow current = CaptureForeground(foreground, tick);
+    ForegroundWindow current = mru_detail::CaptureForeground(eligible, tick);
     bool wasObserved = current.hwnd != nullptr && SameForegroundWindow(current, g_observedForeground) && !g_observedForeground.fromPoll;
     if (current.hwnd) {
         current.fromPoll = !wasObserved;
-        ObserveForeground(current);
-        PushMru(g_observedForeground, tick);
+        mru_detail::ObserveForeground(current);
+        mru_detail::PushMru(g_observedForeground, tick);
     }
     return wasObserved;
 }
@@ -145,15 +190,15 @@ inline void RememberActivation(HWND source, HWND target) {
     uint32_t tick = CurrentTick();
     HWND targetNorm = NormalizeForeground(target);
     if (!targetNorm) targetNorm = RepresentativeOf(target);
-    ForegroundWindow entered = CaptureForeground(targetNorm, tick);
+    ForegroundWindow entered = mru_detail::CaptureExplicitActivation(targetNorm, tick);
     if (!entered.hwnd) return;
 
     HWND sourceNorm = NormalizeForeground(source);
     if (!sourceNorm) sourceNorm = RepresentativeOf(source);
-    ForegroundWindow left = CaptureForeground(sourceNorm, tick);
+    ForegroundWindow left = mru_detail::CaptureExplicitActivation(sourceNorm, tick);
     if (!left.hwnd && !g_mru.empty() && g_mru[0].hwnd == source) left = g_mru[0];
-    if (left.hwnd && AltTabIneligibilityReason(left.hwnd) == nullptr) PushMru(left, tick);
-    PushMru(entered, tick);
+    if (left.hwnd && AltTabIneligibilityReason(left.hwnd) == nullptr) mru_detail::PushMru(left, tick);
+    mru_detail::PushMru(entered, tick);
     g_observedForeground = std::move(entered);
     g_lastReconciledRawForeground = nullptr;
     g_lastReconciledRepForeground = nullptr;
@@ -171,16 +216,15 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now,
             g_hasForegroundWatermark = false;
         }
     }
-    if (ignoreOwn && IsOwnWindow(hwnd)) return;
-    if (IsHiddenOrToolForeground(hwnd)) {
-        if (verifyLiveForeground) {
+    const char* rejectReason = nullptr;
+    EligibleForeground eligible = ResolveEligibleForeground(hwnd, ignoreOwn, &rejectReason);
+    if (!eligible) {
+        if (verifyLiveForeground && rejectReason && std::strcmp(rejectReason, "hidden-or-tool") == 0) {
             g_log.HealthLog("mru ignored hidden/tool foreground raw=" + FormatHexPtr(hwnd));
         }
         return;
     }
-    HWND rep = NormalizeForeground(hwnd);
-    if (!rep) return;
-    if (AltTabIneligibilityReason(rep) != nullptr) return;
+    HWND rep = eligible.hwnd();
     if (verifyLiveForeground) {
         HWND liveFg = GetForegroundWindow();
         if (!liveFg || (ignoreOwn && IsOwnWindow(liveFg))) return;
@@ -194,7 +238,7 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now,
     }
     g_lastReconciledRawForeground = nullptr;
     g_lastReconciledRepForeground = nullptr;
-    ObserveForeground(CaptureForeground(rep, eventTime));
+    mru_detail::ObserveForeground(mru_detail::CaptureForeground(eligible, eventTime));
 }
 
 inline void CALLBACK OnForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD eventTime) {
@@ -205,23 +249,22 @@ inline void CALLBACK OnForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idO
 inline void ReconcileForeground(bool force = false) {
     if (g_exitRequested || g_session || g_committing) return;
     HWND raw = GetForegroundWindow();
-    if (!raw || IsOwnWindow(raw) || IsHiddenOrToolForeground(raw)) return;
+    if (!raw || IsOwnWindow(raw)) return;
     if (!force && raw == g_lastReconciledRawForeground && g_lastReconciledRepForeground != nullptr &&
         g_observedForeground.hwnd == g_lastReconciledRepForeground && !g_observedForeground.fromPoll) {
         return;
     }
-    HWND rep = NormalizeForeground(raw);
-    if (!rep) return;
-    if (AltTabIneligibilityReason(rep) != nullptr) return;
+    EligibleForeground eligible = ResolveEligibleForeground(raw, true);
+    if (!eligible) return;
     g_lastReconciledRawForeground = raw;
-    g_lastReconciledRepForeground = rep;
-    ForegroundWindow current = CaptureForeground(rep, CurrentTick());
+    g_lastReconciledRepForeground = eligible.hwnd();
+    ForegroundWindow current = mru_detail::CaptureForeground(eligible, CurrentTick());
     if (!current.hwnd) return;
     if (SameForegroundWindow(current, g_observedForeground)) {
         g_observedForeground.fromPoll = false;
         return;
     }
-    ObserveForeground(current);
+    mru_detail::ObserveForeground(current);
 }
 
 inline void InstallForegroundHook() {
@@ -232,8 +275,7 @@ inline void InstallForegroundHook() {
     DWORD err = g_foregroundHook ? 0 : GetLastError();
     g_log.HealthLog(std::string("foreground hook installed=") + (g_foregroundHook ? "True" : "False") +
                     " error=" + std::to_string(err));
-    HWND fg = GetForegroundWindow();
-    if (fg && !IsOwnWindow(fg) && !IsHiddenOrToolForeground(fg)) SyncForegroundMru(NormalizeForeground(fg));
+    SyncForegroundMru(GetForegroundWindow(), true);
 }
 
 inline void UninstallForegroundHook() {

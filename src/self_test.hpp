@@ -1,7 +1,10 @@
 #pragma once
 
 #include "app.hpp"
+#include <filesystem>
+#include <fstream>
 #include <psapi.h>
+#include <sstream>
 
 namespace apphopper {
 
@@ -54,6 +57,54 @@ inline void ReportBench(const char* name, int n, Fn&& fn, const std::string& ext
     std::printf("%s x%d p50=%lldus p95=%lldus p99=%lldus%s%s\n",
                 name, n, static_cast<long long>(p50), static_cast<long long>(p95), static_cast<long long>(p99),
                 extra.empty() ? "" : " ", extra.c_str());
+}
+
+inline std::string ReadRepoTextFile(const std::wstring& relPath) {
+    std::filesystem::path p1 = std::filesystem::path(DirectoryOf(ExecutablePath())) / relPath;
+    std::ifstream f(p1, std::ios::binary);
+    if (!f.is_open()) {
+        std::filesystem::path p2(relPath);
+        f.open(p2, std::ios::binary);
+    }
+    if (!f.is_open()) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+inline std::string CheckMruSourceInvariants(const std::string& mruSrc) {
+    if (mruSrc.find("CaptureForeground(EligibleForeground ") == std::string::npos) {
+        return "src/mru.hpp: CaptureForeground must accept EligibleForeground (not raw HWND)";
+    }
+    if (mruSrc.find("CaptureForeground(HWND") != std::string::npos) {
+        return "src/mru.hpp: CaptureForeground must not accept raw HWND";
+    }
+    auto checkNoRawNormalize = [&](const char* fnSig, const char* allowedExpr) -> std::string {
+        size_t pos = mruSrc.find(fnSig);
+        if (pos == std::string::npos) return std::string("src/mru.hpp: missing ") + fnSig;
+        size_t end = mruSrc.find("\ninline ", pos + 10);
+        std::string body = (end == std::string::npos) ? mruSrc.substr(pos) : mruSrc.substr(pos, end - pos);
+        size_t searchFrom = 0;
+        while (true) {
+            size_t hit = body.find("NormalizeForeground(", searchFrom);
+            if (hit == std::string::npos) break;
+            size_t lineStart = body.rfind('\n', hit);
+            size_t lineEnd = body.find('\n', hit);
+            std::string line = body.substr(lineStart == std::string::npos ? 0 : lineStart + 1,
+                                           lineEnd == std::string::npos ? std::string::npos : lineEnd - (lineStart == std::string::npos ? 0 : lineStart + 1));
+            bool okAllowed = (allowedExpr && line.find(allowedExpr) != std::string::npos);
+            if (!okAllowed) {
+                return std::string("src/mru.hpp: ") + fnSig + " must route through ResolveEligibleForeground() instead of NormalizeForeground()";
+            }
+            searchFrom = hit + 20;
+        }
+        return {};
+    };
+    if (auto err = checkNoRawNormalize("inline void HandleForegroundEvent(", "NormalizeForeground(liveFg)"); !err.empty()) return err;
+    if (auto err = checkNoRawNormalize("inline void ReconcileForeground(", nullptr); !err.empty()) return err;
+    if (auto err = checkNoRawNormalize("inline bool SyncForegroundMru(", nullptr); !err.empty()) return err;
+    if (auto err = checkNoRawNormalize("inline void InstallForegroundHook(", nullptr); !err.empty()) return err;
+    return {};
 }
 
 inline int RunSelfTests() {
@@ -625,6 +676,20 @@ inline int RunSelfTests() {
         const char* normalReason = ThreadAttachBypassReason(normal);
         DestroyWindow(normal);
         Check(!isExp && normalReason == nullptr, "normal test window wrongly bypassed AttachThreadInput");
+    });
+
+    RunTest("repo invariants: MRU observers route through EligibleForeground", [] {
+        std::string mruSrc = ReadRepoTextFile(L"src\\mru.hpp");
+        if (mruSrc.empty()) return; // skipped if run outside repo root
+        std::string err = CheckMruSourceInvariants(mruSrc);
+        Check(err.empty(), err.c_str());
+
+        std::string badReconcile = mruSrc;
+        size_t pos = badReconcile.find("EligibleForeground eligible = ResolveEligibleForeground(raw, true);");
+        Check(pos != std::string::npos, "expected ResolveEligibleForeground in ReconcileForeground");
+        badReconcile.replace(pos, 67, "HWND rep = NormalizeForeground(raw);");
+        Check(!CheckMruSourceInvariants(badReconcile).empty(),
+              "CheckMruSourceInvariants failed to reject raw NormalizeForeground bypass in ReconcileForeground");
     });
 
     // ================= 4 Micro-Benchmarks =================
