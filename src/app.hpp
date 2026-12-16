@@ -73,14 +73,7 @@ inline void HandleShellRestart(const char* reason) {
     g_vdm.Reset();
     InitVirtualDesktopManager();
     g_renderer.InvalidateCache();
-    if (!g_session && g_renderer.panelHwnd && g_renderer.chromeHwnd) {
-        SetWindowPos(g_renderer.panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowPos(g_renderer.panelHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowPos(g_renderer.chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
+    if (!g_session) g_renderer.PromoteOverlayTopmost(true);
     if (g_act.enabled) RequestHookRecovery(reason ? reason : "shell restart");
     g_app.trayRetryCount = 0;
     EnsureTrayIcon(true, reason);

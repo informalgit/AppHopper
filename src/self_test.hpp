@@ -107,6 +107,39 @@ inline std::string CheckMruSourceInvariants(const std::string& mruSrc) {
     return {};
 }
 
+inline std::string CheckZOrderSourceInvariants(const std::string& filename, const std::string& src) {
+    std::istringstream iss(src);
+    std::string line;
+    int lineNo = 0;
+    while (std::getline(iss, line)) {
+        lineNo++;
+        if (line.find("DeferWindowPos(") != std::string::npos &&
+            line.find("BeginDeferWindowPos(") == std::string::npos &&
+            line.find("EndDeferWindowPos(") == std::string::npos) {
+            bool hasNoZOrder = (line.find("SWP_NOZORDER") != std::string::npos) ||
+                               ((line.find("showFlags") != std::string::npos || line.find("kHideFlags") != std::string::npos) &&
+                                src.find("SWP_NOZORDER") != std::string::npos);
+            if (line.find("HWND_TOP") != std::string::npos || line.find("HWND_NOTOPMOST") != std::string::npos ||
+                line.find("nullptr") == std::string::npos || !hasNoZOrder) {
+                return filename + ":" + std::to_string(lineNo) +
+                       ": DeferWindowPos must not alter Z-order; pass nullptr + SWP_NOZORDER and use OverlayRenderer::PromoteOverlayTopmost()";
+            }
+        }
+        if (filename != "src\\renderer.hpp" && line.find("SetWindowPos(") != std::string::npos &&
+            (line.find("panelHwnd") != std::string::npos || line.find("chromeHwnd") != std::string::npos)) {
+            return filename + ":" + std::to_string(lineNo) +
+                   ": Do not call SetWindowPos on overlay windows outside src/renderer.hpp; use g_renderer.PromoteOverlayTopmost()";
+        }
+        if (filename == "src\\renderer.hpp" &&
+            line.find("SetWindowPos(chromeHwnd, HWND_TOPMOST") != std::string::npos &&
+            line.find("SWP_NOOWNERZORDER") == std::string::npos) {
+            return filename + ":" + std::to_string(lineNo) +
+                   ": chromeHwnd HWND_TOPMOST must include SWP_NOOWNERZORDER via PromoteOverlayTopmost()";
+        }
+    }
+    return {};
+}
+
 inline int RunSelfTests() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     g_testFailures = 0;
@@ -690,6 +723,26 @@ inline int RunSelfTests() {
         badReconcile.replace(pos, 67, "HWND rep = NormalizeForeground(raw);");
         Check(!CheckMruSourceInvariants(badReconcile).empty(),
               "CheckMruSourceInvariants failed to reject raw NormalizeForeground bypass in ReconcileForeground");
+    });
+
+    RunTest("repo invariants: overlay Z-order owned by PromoteOverlayTopmost", [] {
+        const wchar_t* files[] = {
+            L"src\\app.hpp", L"src\\renderer.hpp", L"src\\activation.hpp",
+            L"src\\hooks.hpp", L"src\\mru.hpp", L"src\\window_table.hpp"
+        };
+        for (const wchar_t* rel : files) {
+            std::string content = ReadRepoTextFile(rel);
+            if (content.empty()) return; // skipped if run outside repo root
+            std::string name(rel, rel + wcslen(rel));
+            std::string err = CheckZOrderSourceInvariants(name, content);
+            Check(err.empty(), err.c_str());
+        }
+        std::string badDefer = "hdwp = DeferWindowPos(hdwp, chromeHwnd, HWND_TOP, 0, 0, 10, 10, SWP_SHOWWINDOW);\n";
+        Check(!CheckZOrderSourceInvariants("src\\renderer.hpp", badDefer).empty(),
+              "CheckZOrderSourceInvariants failed to reject DeferWindowPos with HWND_TOP");
+        std::string badExternal = "SetWindowPos(g_renderer.panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE);\n";
+        Check(!CheckZOrderSourceInvariants("src\\app.hpp", badExternal).empty(),
+              "CheckZOrderSourceInvariants failed to reject external overlay SetWindowPos");
     });
 
     // ================= 4 Micro-Benchmarks =================

@@ -816,6 +816,16 @@ struct OverlayRenderer {
         return false;
     }
 
+    void PromoteOverlayTopmost(bool bounce) {
+        if (!panelHwnd || !chromeHwnd) return;
+        constexpr UINT kZFlags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        if (bounce) {
+            SetWindowPos(panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kZFlags);
+        }
+        SetWindowPos(panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, kZFlags);
+        SetWindowPos(chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0, kZFlags | SWP_NOOWNERZORDER);
+    }
+
     bool EnsureOverlayTopmost(const logic::OverlayLayout& L, HWND fgRef, bool show, bool placed) {
         if (!panelHwnd || !chromeHwnd) return false;
         auto stillCompromised = [&]() {
@@ -835,9 +845,7 @@ struct OverlayRenderer {
         };
 
         if (stillCompromised()) {
-            UINT zFlags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-            SetWindowPos(panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags);
-            SetWindowPos(chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags | SWP_NOOWNERZORDER);
+            PromoteOverlayTopmost(false);
         }
 
         if (show) {
@@ -855,10 +863,7 @@ struct OverlayRenderer {
         }
 
         if (stillCompromised()) {
-            UINT zFlags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-            SetWindowPos(panelHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, zFlags);
-            SetWindowPos(panelHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags);
-            SetWindowPos(chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0, zFlags | SWP_NOOWNERZORDER);
+            PromoteOverlayTopmost(true);
         }
         return !stillCompromised();
     }
