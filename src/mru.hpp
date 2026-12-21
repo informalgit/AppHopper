@@ -19,9 +19,21 @@ inline constexpr uint32_t kShortRoundTripMs = 400;
 inline constexpr uint32_t kGhostFocusRoundTripMs = 250;
 inline constexpr uint32_t kRecentlyForegroundMs = 15000;
 inline constexpr uint32_t kForegroundWatermarkWindowMs = 1000;
+inline constexpr int kForegroundRecheckMaxRetries = 4;
+inline constexpr UINT kForegroundRecheckInitialMs = 100;
+inline constexpr UINT kForegroundRecheckRetryMs = 150;
+inline constexpr int32_t kPendingForegroundMaxAgeMs = 2000;
+
+struct PendingForeground {
+    HWND hwnd = nullptr;
+    uint32_t eventTick = 0;
+    int retriesRemaining = 0;
+};
 
 inline std::vector<ForegroundWindow> g_mru;
 inline ForegroundWindow g_observedForeground;
+inline PendingForeground g_pendingForeground;
+inline void (*g_foregroundRecheckTimerControl)(bool arm, UINT delayMs) = nullptr;
 inline uint32_t g_ignoreForegroundThrough = 0;
 inline bool g_hasForegroundWatermark = false;
 inline HWINEVENTHOOK g_foregroundHook = nullptr;
@@ -167,6 +179,51 @@ inline void ObserveForeground(const ForegroundWindow& current) {
 
 } // namespace mru_detail
 
+inline bool MatchesForegroundCandidate(HWND candidate, HWND liveFg) {
+    if (!candidate || !liveFg) return false;
+    if (candidate == liveFg) return true;
+    if (OwnerChainRoot(liveFg) == candidate) return true;
+    return GetAncestor(liveFg, GA_ROOT) == candidate;
+}
+
+inline void ClearPendingForeground() {
+    g_pendingForeground = PendingForeground{};
+    if (g_foregroundRecheckTimerControl) g_foregroundRecheckTimerControl(false, 0);
+}
+
+inline void ArmPendingForeground(HWND raw, uint32_t eventTick, bool ignoreOwn = true) {
+    if (!raw || (ignoreOwn && IsOwnWindow(raw))) return;
+    if (g_pendingForeground.hwnd != raw) {
+        g_pendingForeground = PendingForeground{raw, eventTick, kForegroundRecheckMaxRetries};
+        if (g_foregroundRecheckTimerControl) g_foregroundRecheckTimerControl(true, kForegroundRecheckInitialMs);
+    } else if (g_pendingForeground.retriesRemaining <= 0) {
+        g_pendingForeground.retriesRemaining = 1;
+        if (g_foregroundRecheckTimerControl) g_foregroundRecheckTimerControl(true, kForegroundRecheckInitialMs);
+    }
+}
+
+namespace mru_detail {
+
+inline bool ObserveLiveForegroundCandidate(HWND liveFg, uint32_t now, bool ignoreOwn = true) {
+    EligibleForeground eligible = ResolveEligibleForeground(liveFg, ignoreOwn);
+    if (!eligible) return false;
+    ForegroundWindow current = CaptureForeground(eligible, now);
+    if (!current.hwnd) return false;
+    if (g_pendingForeground.hwnd && MatchesForegroundCandidate(g_pendingForeground.hwnd, liveFg)) {
+        int32_t ageMs = static_cast<int32_t>(now - g_pendingForeground.eventTick);
+        if (ageMs >= 0 && ageMs < kPendingForegroundMaxAgeMs) {
+            current.enteredTick = g_pendingForeground.eventTick;
+        }
+    }
+    g_lastReconciledRawForeground = liveFg;
+    g_lastReconciledRepForeground = eligible.hwnd();
+    ObserveForeground(current);
+    ClearPendingForeground();
+    return true;
+}
+
+} // namespace mru_detail
+
 inline bool SyncForegroundMru(HWND rawForeground, bool ignoreOwn = false) {
     uint32_t tick = CurrentTick();
     EligibleForeground eligible = ResolveEligibleForeground(rawForeground, ignoreOwn);
@@ -176,6 +233,7 @@ inline bool SyncForegroundMru(HWND rawForeground, bool ignoreOwn = false) {
         }
         return true;
     }
+    ClearPendingForeground();
     ForegroundWindow current = mru_detail::CaptureForeground(eligible, tick);
     bool wasObserved = current.hwnd != nullptr && SameForegroundWindow(current, g_observedForeground) && !g_observedForeground.fromPoll;
     if (current.hwnd) {
@@ -187,6 +245,7 @@ inline bool SyncForegroundMru(HWND rawForeground, bool ignoreOwn = false) {
 }
 
 inline void RememberActivation(HWND source, HWND target) {
+    ClearPendingForeground();
     uint32_t tick = CurrentTick();
     HWND targetNorm = NormalizeForeground(target);
     if (!targetNorm) targetNorm = RepresentativeOf(target);
@@ -222,6 +281,9 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now,
         if (verifyLiveForeground && rejectReason && std::strcmp(rejectReason, "hidden-or-tool") == 0) {
             g_log.HealthLog("mru ignored hidden/tool foreground raw=" + FormatHexPtr(hwnd));
         }
+        if (rejectReason && std::strcmp(rejectReason, "null") != 0 && std::strcmp(rejectReason, "own") != 0) {
+            ArmPendingForeground(hwnd, eventTime, ignoreOwn);
+        }
         return;
     }
     HWND rep = eligible.hwnd();
@@ -233,12 +295,55 @@ inline void HandleForegroundEvent(HWND hwnd, uint32_t eventTime, uint32_t now,
             g_observedForeground.hwnd != nullptr && liveRep == g_observedForeground.hwnd) {
             g_log.HealthLog("mru ignored stale foreground raw=" + FormatHexPtr(hwnd) +
                             " rep=" + FormatHexPtr(rep) + " live=" + FormatHexPtr(liveFg));
+            ArmPendingForeground(hwnd, eventTime, ignoreOwn);
             return;
         }
     }
+    ClearPendingForeground();
     g_lastReconciledRawForeground = nullptr;
     g_lastReconciledRepForeground = nullptr;
     mru_detail::ObserveForeground(mru_detail::CaptureForeground(eligible, eventTime));
+}
+
+inline bool HandleForegroundVisibilityTransition(HWND shownHwnd, HWND liveFg, uint32_t now, bool ignoreOwn = true) {
+    if (g_exitRequested || g_session || g_committing || !shownHwnd || !liveFg || (ignoreOwn && IsOwnWindow(liveFg))) return false;
+    if (!MatchesForegroundCandidate(shownHwnd, liveFg)) return false;
+    if (g_pendingForeground.hwnd == nullptr && g_observedForeground.hwnd != nullptr &&
+        (liveFg == g_observedForeground.hwnd ||
+         (g_lastReconciledRawForeground == liveFg && g_observedForeground.hwnd == g_lastReconciledRepForeground))) {
+        return false;
+    }
+    return mru_detail::ObserveLiveForegroundCandidate(liveFg, now, ignoreOwn);
+}
+
+inline void OnWindowBecameEligibleCandidate(HWND hwnd) {
+    HandleForegroundVisibilityTransition(hwnd, GetForegroundWindow(), CurrentTick(), true);
+}
+
+inline bool HandleForegroundRecheck(HWND liveFg, uint32_t now, bool ignoreOwn = true) {
+    if (g_exitRequested || g_session || g_committing || !g_pendingForeground.hwnd) {
+        ClearPendingForeground();
+        return false;
+    }
+    if (!liveFg || (ignoreOwn && IsOwnWindow(liveFg))) {
+        ClearPendingForeground();
+        return false;
+    }
+    if (mru_detail::ObserveLiveForegroundCandidate(liveFg, now, ignoreOwn)) {
+        return true;
+    }
+    if (MatchesForegroundCandidate(g_pendingForeground.hwnd, liveFg) && g_pendingForeground.retriesRemaining > 0) {
+        g_pendingForeground.retriesRemaining--;
+        if (g_foregroundRecheckTimerControl) g_foregroundRecheckTimerControl(true, kForegroundRecheckRetryMs);
+        return false;
+    }
+    ClearPendingForeground();
+    return false;
+}
+
+inline void OnForegroundRecheckTimer() {
+    if (g_foregroundRecheckTimerControl) g_foregroundRecheckTimerControl(false, 0);
+    HandleForegroundRecheck(GetForegroundWindow(), CurrentTick());
 }
 
 inline void CALLBACK OnForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD eventTime) {

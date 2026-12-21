@@ -91,6 +91,7 @@ inline constexpr UINT_PTR kTimerUpdateSignal = 6;
 inline constexpr UINT_PTR kTimerWarmup = 7;
 inline constexpr UINT_PTR kTimerFirstPump = 8;
 inline constexpr UINT_PTR kTimerTrayRetry = 9;
+inline constexpr UINT_PTR kTimerForegroundRecheck = 10;
 
 inline constexpr UINT kTrayIconId = 1;
 inline constexpr UINT kMenuToggle = 1001;

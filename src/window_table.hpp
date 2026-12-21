@@ -390,7 +390,7 @@ inline const char* AltTabIneligibleIgnoreChain(HWND hwnd) {
     if (title == L"Windows Input Experience") return "input-experience";
 
     bool onCur = true;
-    if (cacheFresh && tw->desktopValid) {
+    if (cacheFresh && tw->desktopValid && (tw->onCurrentDesktop || hwnd != GetForegroundWindow())) {
         onCur = tw->onCurrentDesktop;
     } else {
         onCur = OnCurrentDesktop(hwnd);
@@ -468,6 +468,9 @@ inline void PruneWindowTable() {
     }
 }
 
+// Forward declaration from mru.hpp
+void OnWindowBecameEligibleCandidate(HWND hwnd);
+
 inline void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD eventType, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
     if (eventType == EVENT_SYSTEM_DESKTOPSWITCH) {
         g_windowStateEpoch++;
@@ -479,21 +482,25 @@ inline void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD eventType, HWND hwnd, LO
         return;
     }
     auto it = g_windowTable.find(hwnd);
-    if (it == g_windowTable.end()) return;
-    TrackedWindow& tw = it->second;
-    if (eventType == EVENT_OBJECT_NAMECHANGE) {
-        tw.titleDirty = true;
-    } else if (eventType == EVENT_OBJECT_HIDE) {
-        tw.cloakValid = false;
-        tw.desktopValid = false;
-    } else if (eventType == EVENT_OBJECT_CREATE || eventType == EVENT_OBJECT_SHOW) {
-        tw.cloakValid = false;
-        tw.desktopValid = false;
-        tw.titleDirty = true;
-    } else if (eventType == EVENT_OBJECT_CLOAKED || eventType == EVENT_OBJECT_UNCLOAKED) {
-        tw.cloakValid = false;
-        tw.desktopValid = false;
-        if (tw.className == kClassAppFrame) tw.exe.clear();
+    if (it != g_windowTable.end()) {
+        TrackedWindow& tw = it->second;
+        if (eventType == EVENT_OBJECT_NAMECHANGE) {
+            tw.titleDirty = true;
+        } else if (eventType == EVENT_OBJECT_HIDE) {
+            tw.cloakValid = false;
+            tw.desktopValid = false;
+        } else if (eventType == EVENT_OBJECT_CREATE || eventType == EVENT_OBJECT_SHOW) {
+            tw.cloakValid = false;
+            tw.desktopValid = false;
+            tw.titleDirty = true;
+        } else if (eventType == EVENT_OBJECT_CLOAKED || eventType == EVENT_OBJECT_UNCLOAKED) {
+            tw.cloakValid = false;
+            tw.desktopValid = false;
+            if (tw.className == kClassAppFrame) tw.exe.clear();
+        }
+    }
+    if (eventType == EVENT_OBJECT_SHOW || eventType == EVENT_OBJECT_UNCLOAKED) {
+        OnWindowBecameEligibleCandidate(hwnd);
     }
 }
 

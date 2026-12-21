@@ -241,6 +241,7 @@ inline void StartSession(bool reverse) {
         fgExe = WindowExeCore(fg);
         if (fgExe.empty()) return;
     }
+    ClearPendingForeground();
     bool foregroundWasObserved = SyncForegroundMru(fg, true);
     g_hooks.sessionSeq.fetch_add(1, std::memory_order_acq_rel);
     CancelDeferredActivation();
@@ -551,6 +552,7 @@ inline void RefreshTick() {
 
 inline void RequestExit() {
     g_exitRequested = true;
+    ClearPendingForeground();
     PostAppMsg(WM_APP_EXIT);
 }
 
@@ -820,6 +822,9 @@ inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         EnsureTrayIcon(false, "tray retry");
                     }
                     break;
+                case kTimerForegroundRecheck:
+                    OnForegroundRecheckTimer();
+                    break;
             }
             return 0;
     }
@@ -841,6 +846,11 @@ inline bool CreateMessageWindow(HINSTANCE hInst) {
     if (g_app.msgHwnd && g_app.taskbarCreatedMsg != 0) {
         ChangeWindowMessageFilterEx(g_app.msgHwnd, g_app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
     }
+    g_foregroundRecheckTimerControl = [](bool arm, UINT delayMs) {
+        if (!g_app.msgHwnd || !IsWindow(g_app.msgHwnd)) return;
+        if (arm) SetTimer(g_app.msgHwnd, kTimerForegroundRecheck, delayMs, nullptr);
+        else KillTimer(g_app.msgHwnd, kTimerForegroundRecheck);
+    };
     return g_app.msgHwnd != nullptr;
 }
 

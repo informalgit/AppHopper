@@ -104,6 +104,44 @@ inline std::string CheckMruSourceInvariants(const std::string& mruSrc) {
     if (auto err = checkNoRawNormalize("inline void ReconcileForeground(", nullptr); !err.empty()) return err;
     if (auto err = checkNoRawNormalize("inline bool SyncForegroundMru(", nullptr); !err.empty()) return err;
     if (auto err = checkNoRawNormalize("inline void InstallForegroundHook(", nullptr); !err.empty()) return err;
+    if (auto err = checkNoRawNormalize("inline bool HandleForegroundVisibilityTransition(", nullptr); !err.empty()) return err;
+    if (auto err = checkNoRawNormalize("inline bool HandleForegroundRecheck(", nullptr); !err.empty()) return err;
+
+    auto requireCall = [&](const char* fnSig, const char* requiredExpr, const char* msg) -> std::string {
+        size_t pos = mruSrc.find(fnSig);
+        if (pos == std::string::npos) return std::string("src/mru.hpp: missing ") + fnSig;
+        size_t end = mruSrc.find("\ninline ", pos + 10);
+        std::string body = (end == std::string::npos) ? mruSrc.substr(pos) : mruSrc.substr(pos, end - pos);
+        if (body.find(requiredExpr) == std::string::npos) return msg;
+        return {};
+    };
+    if (auto err = requireCall("inline void HandleForegroundEvent(", "ArmPendingForeground(",
+                               "src/mru.hpp: HandleForegroundEvent must call ArmPendingForeground() on transient rejection"); !err.empty()) return err;
+    if (auto err = requireCall("inline bool ObserveLiveForegroundCandidate(", "ResolveEligibleForeground(",
+                               "src/mru.hpp: ObserveLiveForegroundCandidate must route through ResolveEligibleForeground()"); !err.empty()) return err;
+    return {};
+}
+
+inline std::string CheckWindowTableMruBridgeInvariants(const std::string& wtSrc) {
+    size_t evPos = wtSrc.find("inline void CALLBACK OnWindowEvent(");
+    if (evPos == std::string::npos) return "src/window_table.hpp: missing OnWindowEvent";
+    size_t evEnd = wtSrc.find("\ninline ", evPos + 10);
+    std::string evBody = (evEnd == std::string::npos) ? wtSrc.substr(evPos) : wtSrc.substr(evPos, evEnd - evPos);
+
+    if (evBody.find("if (it == g_windowTable.end()) return;") != std::string::npos) {
+        return "src/window_table.hpp: OnWindowEvent must not early-return on g_windowTable cache miss before calling OnWindowBecameEligibleCandidate()";
+    }
+    if (evBody.find("OnWindowBecameEligibleCandidate(") == std::string::npos) {
+        return "src/window_table.hpp: OnWindowEvent must call OnWindowBecameEligibleCandidate() on SHOW/UNCLOAKED events";
+    }
+
+    size_t eligPos = wtSrc.find("inline const char* AltTabIneligibleIgnoreChain(");
+    if (eligPos == std::string::npos) return "src/window_table.hpp: missing AltTabIneligibleIgnoreChain";
+    size_t eligEnd = wtSrc.find("\ninline ", eligPos + 10);
+    std::string eligBody = (eligEnd == std::string::npos) ? wtSrc.substr(eligPos) : wtSrc.substr(eligPos, eligEnd - eligPos);
+    if (eligBody.find("tw->onCurrentDesktop || hwnd != GetForegroundWindow()") == std::string::npos) {
+        return "src/window_table.hpp: AltTabIneligibleIgnoreChain must not reuse cached negative onCurrentDesktop for the live foreground window";
+    }
     return {};
 }
 
@@ -796,6 +834,182 @@ inline int RunSelfTests() {
         std::string badWmi = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create\n<Task></Task>";
         Check(!CheckUIAccessInstallContract(badWmi, manifestSrc).empty(),
               "CheckUIAccessInstallContract failed to reject Win32_Process.Create");
+    });
+
+    RunTest("repo invariants: window visibility events bridge to MRU without cache bypass", [] {
+        std::string wtSrc = ReadRepoTextFile(L"src\\window_table.hpp");
+        if (wtSrc.empty()) return; // skipped if run outside repo root
+        std::string err = CheckWindowTableMruBridgeInvariants(wtSrc);
+        Check(err.empty(), err.c_str());
+
+        std::string badEarlyReturn = wtSrc;
+        size_t pos = badEarlyReturn.find("if (it != g_windowTable.end()) {");
+        Check(pos != std::string::npos, "expected g_windowTable lookup guard in OnWindowEvent");
+        badEarlyReturn.replace(pos, 32, "if (it == g_windowTable.end()) return;\n    {");
+        Check(!CheckWindowTableMruBridgeInvariants(badEarlyReturn).empty(),
+              "CheckWindowTableMruBridgeInvariants failed to reject early-return cache bypass");
+
+        std::string badDesktopCache = wtSrc;
+        size_t dPos = badDesktopCache.find("tw->onCurrentDesktop || hwnd != GetForegroundWindow()");
+        Check(dPos != std::string::npos, "expected foreground guard on onCurrentDesktop cache");
+        badDesktopCache.replace(dPos, 53, "true");
+        Check(!CheckWindowTableMruBridgeInvariants(badDesktopCache).empty(),
+              "CheckWindowTableMruBridgeInvariants failed to reject unguarded negative desktop cache");
+    });
+
+    RunTest("MRU promotes newly opened hidden-then-shown and tool-then-normal windows to index 1", [] {
+        auto savedMru = g_mru;
+        auto savedObs = g_observedForeground;
+        auto savedPending = g_pendingForeground;
+        auto savedWm = g_hasForegroundWatermark;
+        auto savedTimerFn = g_foregroundRecheckTimerControl;
+
+        auto makeWin = [&](int x, int y, bool show, DWORD exStyle) {
+            HWND h = CreateTestWindow(x, y, 220, 140, nullptr, show, true);
+            if (exStyle != WS_EX_APPWINDOW) {
+                LONG cur = GetWindowLongW(h, GWL_EXSTYLE);
+                SetWindowLongW(h, GWL_EXSTYLE, (cur & ~WS_EX_APPWINDOW) | static_cast<LONG>(exStyle));
+            }
+            return h;
+        };
+
+        HWND old0 = makeWin(20, 20, true, WS_EX_APPWINDOW);
+        HWND old1 = makeWin(40, 40, true, WS_EX_APPWINDOW);
+        HWND old2 = makeWin(60, 60, true, WS_EX_APPWINDOW);
+        HWND old3 = makeWin(80, 80, true, WS_EX_APPWINDOW);
+        HWND wechat = makeWin(100, 100, true, WS_EX_APPWINDOW);
+        HWND article = makeWin(120, 120, false, WS_EX_APPWINDOW); // hidden at activation time
+        HWND toolToNormal = makeWin(140, 140, true, WS_EX_TOOLWINDOW);
+        HWND ownedTool = CreateTestWindow(160, 160, 140, 90, wechat, true, false);
+        SetWindowLongW(ownedTool, GWL_EXSTYLE, GetWindowLongW(ownedTool, GWL_EXSTYLE) | WS_EX_TOOLWINDOW);
+        HWND edge = makeWin(180, 180, true, WS_EX_APPWINDOW);
+
+        for (int i = 0; i < 25; i++) {
+            PumpMessagesOnce();
+            if (OnCurrentDesktop(old0) && OnCurrentDesktop(wechat) && OnCurrentDesktop(edge)) break;
+            Sleep(10);
+        }
+
+        auto cleanup = [&]() {
+            for (HWND h : {ownedTool, toolToNormal, article, edge, wechat, old3, old2, old1, old0}) {
+                DestroyWindow(h);
+            }
+            g_mru = savedMru;
+            g_observedForeground = savedObs;
+            g_pendingForeground = savedPending;
+            g_hasForegroundWatermark = savedWm;
+            g_foregroundRecheckTimerControl = savedTimerFn;
+        };
+
+        try {
+            // Scenario A: WeChatAppEx hidden-then-shown before any second EVENT_SYSTEM_FOREGROUND
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_pendingForeground = PendingForeground{};
+            g_hasForegroundWatermark = false;
+            g_foregroundRecheckTimerControl = nullptr;
+
+            HandleForegroundEvent(old0, 1000, 1000, false, false);
+            HandleForegroundEvent(old1, 2000, 2000, false, false);
+            HandleForegroundEvent(old2, 3000, 3000, false, false);
+            HandleForegroundEvent(old3, 4000, 4000, false, false);
+            HandleForegroundEvent(wechat, 5000, 5000, false, false);
+
+            HandleForegroundEvent(article, 10000, 10000, false, false);
+            Check(g_pendingForeground.hwnd == article, "hidden activation did not arm pending foreground");
+            ShowWindow(article, SW_SHOWNOACTIVATE);
+            for (int i = 0; i < 25; i++) {
+                PumpMessagesOnce();
+                if (OnCurrentDesktop(article)) break;
+                Sleep(10);
+            }
+            Check(HandleForegroundVisibilityTransition(article, article, 10040, false),
+                  "visibility transition failed to observe newly shown article window");
+            Check(g_pendingForeground.hwnd == nullptr, "pending foreground was not cleared after observation");
+
+            HandleForegroundEvent(edge, 13000, 13000, false, false);
+            std::vector<AppEntry> entries;
+            std::vector<HWND> list = {edge, wechat, old3, old2, old1, old0, article};
+            for (size_t i = 0; i < list.size(); i++) {
+                AppEntry e;
+                e.reprHwnd = RepresentativeOf(list[i]);
+                e.rank = static_cast<int>(i);
+                e.mru = -1;
+                entries.push_back(std::move(e));
+            }
+            RankForegroundHistory(entries);
+            SortSessionEntries(RepresentativeOf(edge), entries, true);
+            Check(entries.size() >= 2 && entries[1].reprHwnd == RepresentativeOf(article),
+                  "hidden-then-shown article window did not land at switcher index 1");
+
+            // Scenario B: transient WS_EX_TOOLWINDOW cleared without SHOW event -> recheck timer observes it
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_pendingForeground = PendingForeground{};
+            HandleForegroundEvent(wechat, 20000, 20000, false, false);
+            HandleForegroundEvent(toolToNormal, 21000, 21000, false, false);
+            Check(g_pendingForeground.hwnd == toolToNormal, "toolwindow activation did not arm pending foreground");
+            LONG tEx = GetWindowLongW(toolToNormal, GWL_EXSTYLE);
+            SetWindowLongW(toolToNormal, GWL_EXSTYLE, (tEx & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
+            Check(HandleForegroundRecheck(toolToNormal, 21100, false),
+                  "recheck timer failed to observe window after clearing WS_EX_TOOLWINDOW");
+            HandleForegroundEvent(edge, 24000, 24000, false, false);
+            Check(!g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(toolToNormal),
+                  "tool-then-normal window was not promoted to MRU top");
+
+            // Scenario C: persistent toolwindow exhausts bounded retries and clears pending state
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_pendingForeground = PendingForeground{};
+            HandleForegroundEvent(wechat, 30000, 30000, false, false);
+            HandleForegroundEvent(ownedTool, 31000, 31000, false, false);
+            Check(g_pendingForeground.hwnd == ownedTool, "ownedTool did not arm pending foreground");
+            for (int r = 0; r <= kForegroundRecheckMaxRetries + 2; r++) {
+                HandleForegroundRecheck(ownedTool, 31100 + r * 150, false);
+            }
+            Check(g_pendingForeground.hwnd == nullptr, "persistent tool popup did not exhaust retries cleanly");
+            Check(g_observedForeground.hwnd == RepresentativeOf(wechat),
+                  "persistent tool popup polluted observed foreground");
+
+            // Scenario D: background ShowWindow must not steal MRU from current live foreground
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_pendingForeground = PendingForeground{};
+            HandleForegroundEvent(wechat, 40000, 40000, false, false);
+            HandleForegroundEvent(edge, 41000, 41000, false, false);
+            Check(!HandleForegroundVisibilityTransition(article, edge, 41500, false),
+                  "background ShowWindow unexpectedly changed MRU");
+            Check(g_observedForeground.hwnd == RepresentativeOf(edge),
+                  "background ShowWindow altered observed foreground");
+
+            // Scenario E: sub-250ms hidden->shown->return flash still ignored as ghost round-trip
+            HWND flash = makeWin(200, 200, false, WS_EX_APPWINDOW);
+            g_mru.clear();
+            g_observedForeground = ForegroundWindow{};
+            g_pendingForeground = PendingForeground{};
+            HandleForegroundEvent(old0, 50000, 50000, false, false);
+            HandleForegroundEvent(wechat, 51000, 51000, false, false);
+            HandleForegroundEvent(flash, 52000, 52000, false, false);
+            ShowWindow(flash, SW_SHOWNOACTIVATE);
+            for (int i = 0; i < 25; i++) {
+                PumpMessagesOnce();
+                if (OnCurrentDesktop(flash)) break;
+                Sleep(10);
+            }
+            Check(HandleForegroundVisibilityTransition(flash, flash, 52030, false),
+                  "flash window was not observed on visibility transition");
+            HandleForegroundEvent(wechat, 52120, 52120, false, false);
+            bool flashInMru = std::any_of(g_mru.begin(), g_mru.end(), [&](const ForegroundWindow& fw) {
+                return fw.hwnd == RepresentativeOf(flash);
+            });
+            DestroyWindow(flash);
+            Check(!flashInMru && !g_mru.empty() && g_mru[0].hwnd == RepresentativeOf(wechat),
+                  "sub-250ms hidden->shown->return flash bypassed ghost round-trip filter");
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+        cleanup();
     });
 
     // ================= 4 Micro-Benchmarks =================
