@@ -437,6 +437,30 @@ inline int RunSelfTests() {
         g_mru = savedMru; g_observedForeground = savedObs; g_hasForegroundWatermark = savedWm;
     });
 
+    RunTest("startup graphics warmup stays hidden and reuses the device on first render", [] {
+        Check(g_renderer.CreateOverlayWindows(GetModuleHandleW(nullptr)), "CreateOverlayWindows failed");
+        try {
+            WarmStartupGraphics(11);
+            Check(g_renderer.gfxInitialized && g_renderer.headerFormat && g_renderer.borderSurface &&
+                  g_renderer.ringSurface, "graphics were not prepared");
+            Check(!IsWindowVisible(g_renderer.panelHwnd) && !IsWindowVisible(g_renderer.chromeHwnd) &&
+                  g_renderer.thumbs.empty() && g_renderer.cardSlotVisuals.empty() && !g_session,
+                  "warmup exposed the overlay or created a session");
+            auto* device = g_renderer.dcompDevice.Get();
+            std::vector<AppEntry> apps(1);
+            apps[0].title = L"First window";
+            logic::OverlayLayout layout{};
+            logic::ComputeLayout(RECT{0, 0, 1920, 1080}, 1, 1.0, layout);
+            Check(g_renderer.RenderFullVisualTree(apps, layout, 0, 0, false, ArgbColor{255, 0, 120, 215}) &&
+                  g_renderer.dcompDevice.Get() == device && !g_renderer.cardCache.empty(),
+                  "first render did not reuse the warm device");
+        } catch (...) {
+            g_renderer.DestroyOverlayWindows();
+            throw;
+        }
+        g_renderer.DestroyOverlayWindows();
+    });
+
     RunTest("popup delay clamps bounds and deferred reveal skips overlay on quick tap", [] {
         Check(ClampPopupDelayMs(-5) == 0 && ClampPopupDelayMs(80) == 80 && ClampPopupDelayMs(5000) == kMaxPopupDelayMs,
               "popup delay clamp failed");
@@ -1012,7 +1036,23 @@ inline int RunSelfTests() {
         cleanup();
     });
 
-    // ================= 4 Micro-Benchmarks =================
+    RunTest("pending Tab keeps direction and timestamp including tick wrap", [] {
+        for (DWORD tick : {0ul, 1ul, 0xfffffffful}) {
+            for (bool reverse : {false, true}) {
+                auto tab = PackTab(tick, reverse);
+                Check(tab && (tab >> 2) == tick && bool(tab & 1) == reverse, "Tab timestamp lost");
+            }
+        }
+        Check(UiCpuUs() >= 0, "thread CPU time unavailable");
+    });
+
+    RunTest("hard fault snapshot returns a monotonic process counter", [] {
+        auto first = ProcessHardFaults();
+        Check(first >= 0 && ProcessHardFaults() >= first, "hard fault snapshot unavailable");
+    });
+
+    // Micro-benchmarks
+    ReportBench("bench_fault_snapshot", 20, [&](int) { ProcessHardFaults(); });
     InstallWindowEventHooks();
     for (int w = 0; w < 5; w++) EnumerateEntries(nullptr, {});
     ReportBench("bench_enum", 50, [&](int) { EnumerateEntries(nullptr, {}); },
@@ -1045,6 +1085,29 @@ inline int RunSelfTests() {
         ReportBench("bench_move_index", 60, [&](int i) {
             g_renderer.MoveFocusRing(L11, 0, 11, i % 11);
         });
+        // Pair both policies with one changed title. Exclude Trim itself from redraw time.
+        std::vector<int64_t> redraw[2];
+        for (int i = 0; i < 80; ++i) {
+            int trim = (i ^ (i >> 1)) & 1;
+            list11[0].title = L"Changed " + std::to_wstring(i);
+            if (trim) g_renderer.TrimGraphics();
+            int64_t begin = QpcNow();
+            OverlayRenderer::RenderStats stats{};
+            bool ok = g_renderer.RenderFullVisualTree(list11, L11, 0, 1, false, ArgbColor{255, 0, 120, 215}, &stats);
+            redraw[trim].push_back(QpcToUs(QpcNow() - begin));
+            if (!ok || stats.builds != 1) {
+                ++g_testFailures;
+                std::printf("FAIL expected one changed card per redraw\n");
+                break;
+            }
+        }
+        for (int trim : {0, 1}) {
+            auto& v = redraw[trim];
+            if (v.size() != 40) continue;
+            std::sort(v.begin(), v.end());
+            std::printf("bench_redraw trim=%d n=40 p50Us=%lld p95Us=%lld maxUs=%lld\n",
+                        trim, (long long)v[19], (long long)v[37], (long long)v.back());
+        }
         g_renderer.DestroyOverlayWindows();
     }
 
@@ -1057,7 +1120,8 @@ inline int RunSelfTests() {
         ReportBench("bench_commit_handoff", 20, [&](int i) {
             HWND target = (i % 2 == 0) ? f1 : f2;
             if (ForceForeground(target)) okCount++;
-        }, "ok=" + std::to_string(okCount) + "/20");
+        });
+        std::printf("bench_commit_handoff ok=%d/20\n", okCount);
         DestroyWindow(f2);
         DestroyWindow(f1);
         if (fgOrig && IsWindow(fgOrig)) SetForegroundWindow(fgOrig);

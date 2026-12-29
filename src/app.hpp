@@ -5,6 +5,7 @@
 #include "icons.hpp"
 #include "renderer.hpp"
 #include "updater.hpp"
+#include <winternl.h>
 
 namespace apphopper {
 
@@ -103,12 +104,77 @@ inline double MonitorScale(HWND hwnd, RECT& workOut) {
     return 1.0;
 }
 
+inline void WarmStartupGraphics(int windowCount) {
+    if (g_renderer.gfxInitialized || !g_renderer.chromeHwnd || g_exitRequested ||
+        g_session || g_committing || g_app.overlayRevealed) return;
+
+    // Keep the single-threaded D2D factory on the UI thread. Submit an empty
+    // tree to the hidden target without touching thumbnails, focus or session state.
+    int64_t begin = QpcNow();
+    RECT work{};
+    double scale = MonitorScale(GetForegroundWindow(), work);
+    logic::OverlayLayout layout{};
+    logic::ComputeLayout(work, std::max(1, windowCount), scale, layout);
+    OverlayRenderer::RenderStats stats{};
+    bool ok = g_renderer.RenderFullVisualTree({}, layout, 0, -1, g_theme.LightTheme(),
+                                              g_theme.AccentColor(), &stats);
+    if (!ok) g_renderer.ReleaseGraphics(); // Retry through the normal first-show path.
+    g_log.HealthLog(std::string("startup graphics warmup ok=") + (ok ? "True" : "False") +
+                    " prepUs=" + std::to_string(stats.prepareUs) +
+                    " commitUs=" + std::to_string(stats.commitUs) +
+                    " totalUs=" + std::to_string(QpcToUs(QpcNow() - begin)));
+}
+
 inline void SetSessionActive(bool active) {
     g_session = active;
     if (g_app.msgHwnd && IsWindow(g_app.msgHwnd)) {
         if (active) SetTimer(g_app.msgHwnd, kTimerSessionWatchdog, 30, nullptr);
         else KillTimer(g_app.msgHwnd, kTimerSessionWatchdog);
     }
+}
+
+// SystemProcessInformation is a system-wide snapshot. Only pay for it in diagnostic runs.
+inline bool TraceHardFaults() {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"APPHOPPER_TRACE_FAULTS", value, 2) == 1 && value[0] == L'1';
+    }();
+    return enabled;
+}
+
+inline int64_t ProcessHardFaults() {
+    using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    static auto query = reinterpret_cast<Query>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    if (!query) return -1;
+    static std::vector<BYTE> data(1024 * 1024);
+    ULONG used = 0;
+    NTSTATUS status = query(SystemProcessInformation, data.data(), static_cast<ULONG>(data.size()), &used);
+    if (status < 0 && used > data.size() && used < 32 * 1024 * 1024) {
+        data.resize(used + 65536);
+        status = query(SystemProcessInformation, data.data(), static_cast<ULONG>(data.size()), &used);
+    }
+    if (status < 0 || used > data.size()) return -1;
+    for (size_t pos = 0; pos + sizeof(SYSTEM_PROCESS_INFORMATION) <= used;) {
+        SYSTEM_PROCESS_INFORMATION info{};
+        std::memcpy(&info, data.data() + pos, sizeof(info));
+        if (reinterpret_cast<uintptr_t>(info.UniqueProcessId) == GetCurrentProcessId()) {
+            // Windows 10+ HardFaultCount is in the SDK's reserved prefix, after WorkingSetPrivateSize.
+            ULONG faults = 0;
+            std::memcpy(&faults, data.data() + pos + 16, sizeof(faults));
+            return faults;
+        }
+        if (!info.NextEntryOffset || info.NextEntryOffset > used - pos) break;
+        pos += info.NextEntryOffset;
+    }
+    return -1;
+}
+
+inline int64_t UiCpuUs() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return -1;
+    auto ticks = [](FILETIME t) { return (uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime; };
+    return static_cast<int64_t>((ticks(kernel) + ticks(user)) / 10);
 }
 
 inline void EndSession(bool keepMouseHook = false, bool asyncThumbs = false) {
@@ -132,19 +198,31 @@ inline void EndSession(bool keepMouseHook = false, bool asyncThumbs = false) {
         g_app.moveTotalTicks = 0;
         g_app.moveMaxTicks = 0;
     }
+    int64_t beforeHook = QpcNow();
     if (!keepMouseHook && !g_hooks.swallowMouseUp.load(std::memory_order_acquire)) UninstallMouseHook();
+    int64_t afterHook = QpcNow();
     g_renderer.HideOverlay(g_app.msgHwnd, &g_app.apps, asyncThumbs);
     g_app.apps.clear();
     g_app.sessionForeground = nullptr;
     g_app.sessionForegroundExe.clear();
-    if (asyncThumbs) g_renderer.TrimGraphics();
+    // Keep the device warm between switches. The existing surface LRU remains bounded.
+    int64_t done = QpcNow();
+    if (QpcToUs(done - beforeHook) >= 10000) {
+        g_log.HealthLog("perf cleanup mouseOffUs=" + std::to_string(QpcToUs(afterHook - beforeHook))
+                        + " releaseUs=" + std::to_string(QpcToUs(done - afterHook)));
+    }
 }
 
-inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tSort = 0, uint32_t perfQueue = 0, bool foregroundWasObserved = false) {
+inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tSort = 0, uint32_t perfQueue = 0, bool foregroundWasObserved = false,
+                               int64_t cpuStart = -1, int64_t faultsStart = -1) {
     if (!g_session || g_app.overlayRevealed) return;
     if (g_app.msgHwnd) KillTimer(g_app.msgHwnd, kTimerRevealDelay);
 
     int64_t tBegin = tStart != 0 ? tStart : QpcNow();
+    if (!tStart) {
+        if (TraceHardFaults()) faultsStart = ProcessHardFaults();
+        cpuStart = UiCpuUs();
+    }
     int64_t tOverlay0 = QpcNow();
     int iconsBefore = g_icons.queuedCount;
     for (auto& e : g_app.apps) e.icon = g_icons.CachedIcon(e.exe, e.reprHwnd);
@@ -158,12 +236,13 @@ inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tS
     g_renderer.RegisterThumbnails(g_app.apps, g_app.layout, g_app.pageStart);
     int64_t tThumbs = QpcNow();
 
+    OverlayRenderer::RenderStats render{};
     bool rendered = g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
-                                                   g_app.sessionLight, g_app.sessionAccent);
+                                                   g_app.sessionLight, g_app.sessionAccent, &render);
     if (!rendered) {
         g_log.HealthLog("overlay render retry after graphics reset");
         rendered = g_renderer.RenderFullVisualTree(g_app.apps, g_app.layout, g_app.pageStart, g_app.index,
-                                                   g_app.sessionLight, g_app.sessionAccent);
+                                                   g_app.sessionLight, g_app.sessionAccent, &render);
         if (!rendered) g_log.HealthLog("overlay render failed after retry");
     }
     int64_t tChrome = QpcNow();
@@ -197,7 +276,7 @@ inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tS
     int64_t revealUs = QpcToUs(tReveal - tChrome);
     int64_t totalUs = QpcToUs(tReveal - tBegin);
 
-    char buf[384];
+    char buf[640];
     if (tStart != 0) {
         std::snprintf(buf, sizeof(buf),
                       "perf start fastPath=False enum=%lld enumUs=%lld sortUs=%lld iconsUs=%lld panelUs=%lld "
@@ -220,12 +299,26 @@ inline void ShowSessionOverlay(int64_t tStart = 0, int64_t tEnum = 0, int64_t tS
                       static_cast<long long>(revealUs), static_cast<long long>(totalUs),
                       g_icons.queuedCount - iconsBefore, g_app.apps.size());
     }
+    int64_t postUs = QpcToUs(QpcNow() - tReveal);
+    if (totalUs >= 50000 || postUs >= 10000 || perfQueue >= 100 || TraceHardFaults()) {
+        int64_t cpuEnd = UiCpuUs();
+        int64_t faultsEnd = faultsStart >= 0 ? ProcessHardFaults() : -1;
+        size_t used = std::strlen(buf);
+        std::snprintf(buf + used, sizeof(buf) - used,
+                      " prepUs=%lld cardsUs=%lld builds=%d commitUs=%lld postUs=%lld uiCpuUs=%lld hardFaults=%lld",
+                      (long long)render.prepareUs, (long long)render.cardsUs, render.builds,
+                      (long long)render.commitUs, (long long)postUs,
+                      (long long)(cpuStart >= 0 && cpuEnd >= cpuStart ? cpuEnd - cpuStart : -1),
+                      (long long)(faultsStart >= 0 && faultsEnd >= faultsStart ? faultsEnd - faultsStart : -1));
+    }
     g_log.HealthLog(buf);
 }
 
-inline void StartSession(bool reverse) {
+inline void StartSession(bool reverse, uint32_t eventTick) {
+    uint32_t perfQueue = CurrentTick() - eventTick;
+    int64_t faultsStart = TraceHardFaults() ? ProcessHardFaults() : -1;
     int64_t tStart = QpcNow();
-    uint32_t perfQueue = CurrentTick() - g_hooks.hookEventTime.load(std::memory_order_acquire);
+    int64_t cpuStart = UiCpuUs();
     HWND fgRaw = GetForegroundWindow();
     if (!fgRaw) { g_log.Log("start aborted: no foreground window"); return; }
     std::wstring fgExe = WindowExeCore(fgRaw);
@@ -278,7 +371,7 @@ inline void StartSession(bool reverse) {
     }
 
     if (g_app.popupDelayMs <= 0) {
-        ShowSessionOverlay(tStart, tEnum, tSort, perfQueue, foregroundWasObserved);
+        ShowSessionOverlay(tStart, tEnum, tSort, perfQueue, foregroundWasObserved, cpuStart, faultsStart);
         return;
     }
     if (AltDown() && g_app.msgHwnd) {
@@ -439,6 +532,7 @@ inline void Commit() {
 
     bool keepMouseHook = deferred && inputBeforeKnown && g_hooks.mouseHook.load(std::memory_order_acquire) != nullptr;
     EndSession(keepMouseHook, true);
+    int64_t tClean = QpcNow();
 
     if (deferred) {
         if (IsOwnWindow(GetForegroundWindow()) && IsWindow(sourceForDeferred)) SetForegroundWindow(sourceForDeferred);
@@ -460,24 +554,27 @@ inline void Commit() {
     int64_t switchTicks = (tSwitchEnd - tHideEnd) - claimTicks;
     int64_t landTicks = tLandEnd - tSwitchEnd;
     int64_t totalTicks = tLandEnd - tCommit0;
-    char buf[384];
+    int64_t tDone = QpcNow();
+    char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "activation-trace result target=%s foreground=%s ok=%s path=%s singleHop=%s "
-                  "claimUs=%lld switchUs=%lld hideUs=%lld landUs=%lld totalUs=%lld",
+                  "claimUs=%lld switchUs=%lld hideUs=%lld landUs=%lld totalUs=%lld cleanupUs=%lld afterCleanupUs=%lld fullUs=%lld",
                   FormatHexPtr(target).c_str(), FormatHexPtr(now).c_str(), ok ? "True" : "False",
                   g_act.lastFocusPath.c_str(), singleHop ? "True" : "False",
                   static_cast<long long>(QpcToUs(claimTicks)),
                   static_cast<long long>(QpcToUs(switchTicks)),
                   static_cast<long long>(QpcToUs(hideTicks)),
                   static_cast<long long>(QpcToUs(landTicks)),
-                  static_cast<long long>(QpcToUs(totalTicks)));
+                  static_cast<long long>(QpcToUs(totalTicks)),
+                  static_cast<long long>(QpcToUs(tClean - tLandEnd)),
+                  static_cast<long long>(QpcToUs(tDone - tClean)),
+                  static_cast<long long>(QpcToUs(tDone - tCommit0)));
     g_log.HealthLog(buf);
 
     if (!g_session && !g_act.deferredPending && !g_hooks.swallowMouseUp.load(std::memory_order_acquire)) UninstallMouseHook();
     FinishForegroundHandoff(armWatermark);
-    if (g_act.pendingStart) {
-        g_act.pendingStart = false;
-        PostAppMsg(WM_APP_START, g_act.pendingReverse ? 1 : 0);
+    if (auto tab = g_act.pendingTab.exchange(0)) {
+        PostAppMsg(WM_APP_START, tab & 1u, static_cast<LPARAM>(tab >> 2));
     }
     if (g_exitRequested) PostAppMsg(WM_APP_EXIT);
 }
@@ -614,7 +711,7 @@ inline void DispatchAppMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (g_committing) { ReplayNativeTab(rev); break; }
             if (g_session) MoveIndex(rev ? -1 : 1);
             else {
-                StartSession(rev);
+                StartSession(rev, static_cast<uint32_t>(lp));
                 if (!g_session) { ReplayNativeTab(rev); break; }
             }
             if (g_session && !AltDown()) Commit();
@@ -738,9 +835,8 @@ inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RememberActivation(src, dst);
             }
             FinishForegroundHandoff(ok);
-            if (g_act.pendingStart) {
-                g_act.pendingStart = false;
-                PostAppMsg(WM_APP_START, g_act.pendingReverse ? 1 : 0);
+            if (auto tab = g_act.pendingTab.exchange(0)) {
+                PostAppMsg(WM_APP_START, tab & 1u, static_cast<LPARAM>(tab >> 2));
             }
             return 0;
         }
@@ -809,6 +905,7 @@ inline LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         MigrateStartup();
                         auto entries = EnumerateEntries(nullptr, {});
                         for (const auto& e : entries) g_icons.CachedIcon(e.exe, e.reprHwnd);
+                        if (g_act.enabled) WarmStartupGraphics(static_cast<int>(entries.size()));
                     }
                     break;
                 }

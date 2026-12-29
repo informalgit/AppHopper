@@ -145,8 +145,8 @@ struct ActivationState {
     std::atomic<uint32_t> handoffLastReleaseTime{0};
     std::atomic<bool> handoffInterveningInput{false};
     std::atomic<bool> enabled{true};
-    std::atomic<bool> pendingStart{false};
-    std::atomic<bool> pendingReverse{false};
+    // Zero means empty. Keep direction and event tick together across threads.
+    std::atomic<uint64_t> pendingTab{0};
 };
 
 inline ActivationState g_act;

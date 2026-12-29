@@ -33,7 +33,6 @@ struct HookState {
     std::atomic<bool> swallowMouseUp{false};
     uint32_t swallowMouseUpAt = 0;
 
-    std::atomic<uint32_t> hookEventTime{0};
     std::atomic<ULONG_PTR> probeTag{0};
     std::atomic<bool> probeSeen{false};
     int64_t probeSentAt = -1;
@@ -75,6 +74,10 @@ inline bool CtrlDown() {
     return (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0 ||
            (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0 ||
            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+}
+
+inline uint64_t PackTab(DWORD tick, bool reverse) {
+    return (uint64_t{tick} << 2) | 2u | (reverse ? 1u : 0u);
 }
 
 inline bool PostAppMsg(UINT msg, WPARAM wp = 0, LPARAM lp = 0) {
@@ -341,9 +344,8 @@ inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         bool inSession = g_session.load(std::memory_order_acquire);
         if (enabled && committing && s->vkCode == VK_TAB && !up &&
             logic::ShouldCaptureTab(altFlag, CtrlDown(), WinDown())) {
-            g_act.pendingReverse.store((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, std::memory_order_release);
-            g_act.pendingStart.store(true, std::memory_order_release);
-            g_hooks.hookEventTime.store(s->time, std::memory_order_release);
+            g_act.pendingTab.store(PackTab(s->time, (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0),
+                                   std::memory_order_release);
             g_hooks.tabHookDown = true;
             g_hooks.tabPassedDown = false;
             EnsureAltMenuMasked(g_hooks.altMenuMasked);
@@ -352,10 +354,9 @@ inline LRESULT CALLBACK KbHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if (enabled && !committing) {
             if (s->vkCode == VK_TAB && !up && logic::ShouldCaptureTab(altFlag, CtrlDown(), WinDown())) {
                 bool rev = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                bool posted = !inSession ? PostAppMsg(WM_APP_START, rev ? 1 : 0)
+                bool posted = !inSession ? PostAppMsg(WM_APP_START, rev ? 1 : 0, s->time)
                                          : PostAppMsg(rev ? WM_APP_PREV : WM_APP_NEXT);
                 if (posted) {
-                    if (!inSession) g_hooks.hookEventTime.store(s->time, std::memory_order_release);
                     g_hooks.tabHookDown = true;
                     EnsureAltMenuMasked(g_hooks.altMenuMasked);
                     return 1;
@@ -478,8 +479,7 @@ inline bool InstallKeyboardHook(const std::string& reason) {
     }
     g_hooks.generation++;
     g_hooks.awaitingVerification = true;
-    g_act.pendingStart.store(false, std::memory_order_release);
-    g_act.pendingReverse.store(false, std::memory_order_release);
+    g_act.pendingTab.store(0, std::memory_order_release);
     g_hooks.keysDownSince = 0;
     g_log.HealthLog("hook installed generation=" + std::to_string(g_hooks.generation) + " reason=" + reason +
                     " tid=" + std::to_string(g_hooks.threadId) + "; awaiting input callback");

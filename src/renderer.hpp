@@ -54,7 +54,7 @@ struct OverlayRenderer {
     HWND panelHwnd = nullptr;
     HWND chromeHwnd = nullptr;
 
-    // Lazy-loaded graphics modules (loaded on first overlay reveal)
+    // Loaded by startup warmup or, if skipped, by the first overlay render.
     HMODULE hD3d11 = nullptr;
     HMODULE hDcomp = nullptr;
     HMODULE hD2d1 = nullptr;
@@ -676,8 +676,15 @@ struct OverlayRenderer {
         }
     }
 
+    struct RenderStats {
+        int64_t prepareUs = 0, cardsUs = 0, commitUs = 0;
+        int builds = 0;
+    };
+
     bool RenderFullVisualTree(const std::vector<AppEntry>& apps, const logic::OverlayLayout& L,
-                              int pageStart, int selectedIndex, bool light, ArgbColor accent) {
+                              int pageStart, int selectedIndex, bool light, ArgbColor accent, RenderStats* stats = nullptr) {
+        int64_t begin = stats ? QpcNow() : 0;
+        int before = surfaceBuilds;
         if (!EnsureGraphics()) return false;
         EnsureTextFormats(L.scale);
         if (!EnsureBorderSurface(L, light)) return false;
@@ -697,6 +704,7 @@ struct OverlayRenderer {
             cardSlotVisuals.push_back(std::move(v));
         }
 
+        int64_t cards = stats ? QpcNow() : 0;
         for (size_t slot = 0; slot < cardSlotVisuals.size(); slot++) {
             if (slot < neededSlots) {
                 const AppEntry& app = apps[static_cast<size_t>(pageStart) + slot];
@@ -710,6 +718,7 @@ struct OverlayRenderer {
             }
         }
 
+        int64_t cardsEnd = stats ? QpcNow() : 0;
         EnsurePageIndicator(L, pageStart, static_cast<int>(apps.size()), light);
 
         if (selectedIndex >= pageStart && selectedIndex < pageEnd) {
@@ -722,7 +731,15 @@ struct OverlayRenderer {
             focusRingVisual->SetContent(nullptr);
         }
 
-        return HandleDCompError(dcompDevice->Commit());
+        int64_t submit = stats ? QpcNow() : 0;
+        bool ok = HandleDCompError(dcompDevice->Commit());
+        if (stats) {
+            stats->commitUs = QpcToUs(QpcNow() - submit);
+            stats->cardsUs = QpcToUs(cardsEnd - cards);
+            stats->prepareUs = QpcToUs(cards - begin + submit - cardsEnd);
+            stats->builds = surfaceBuilds - before;
+        }
+        return ok;
     }
 
     // P1 fast path: moving selection on same page only updates Visual offset + Commit()!
